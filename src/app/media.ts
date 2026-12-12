@@ -5,9 +5,10 @@ import { cutout, lightnessFor, recolor } from '../img/composite';
 import { capability } from '../hf/bridge';
 import type { LibItem } from '../hf/tools';
 import { directLoads, downloadImage, uploadImage, videoFrame } from '../hf/transport';
-import { baseLayer, imageLayer, isPlain, uid, type Layer, type RefImage, type RefRole, type VideoItem } from './model';
-import { generate, PROMPTS, type Quality } from './ops';
-import { canFollowUp, fitDuration, fitSize, imageModel, imageParams, videoModel, videoRequest, type Format } from './models';
+import { baseLayer, imageLayer, isPlain, uid, type Doc, type Layer, type Project, type RefImage, type RefRole, type VideoItem } from './model';
+import { generate, PROMPTS, refWord, uploadRefs, type Quality } from './ops';
+import { canFollowUp, fitDuration, fitSize, imageModel, imageParams, refsReplaceFrames, videoModel, videoRefRoom, videoRequest, type Format, type VideoModel } from './models';
+import * as persist from './persist';
 import { signal } from '@preact/signals';
 import { okUrl } from '../hf/tools';
 import { activeLayer, commit, compare, compareRef, currentNode, dialog, dirty, doc, drawLayer, flatten, flushCommit, getBlob, getCanvas, layerPicks, locked, mutate, newProject, project, putBlob, putCanvas, runTask, selection, toast, tool, updateProject, type TaskHandle } from './store';
@@ -62,18 +63,26 @@ export async function openLibraryItem(item: LibItem, t: TaskHandle) {
 
 // ---------------------------------------------------------------- references
 
-export const MAX_REFS = 14;
+/** How many reference images a project keeps. A request takes as many of them as its model allows. */
+export const MAX_REFS = 30;
 
-export async function addReference(file: Blob, name: string, role: RefRole = 'nesne') {
-  const p = project.value;
-  if (!p) return;
-  if (p.refs.length >= MAX_REFS) return void toast(`En fazla ${MAX_REFS} referans eklenebilir.`, 'error');
+/**
+ * Adds a reference image to the project and returns its id. `active` is whether image edits use it from now on;
+ * one that was added for a video starts switched off there.
+ */
+export async function addReference(file: Blob, name: string, role: RefRole = 'nesne', active = true): Promise<string | undefined> {
+  const pid = project.value?.id;
+  if (!pid) return;
+  if (project.value!.refs.length >= MAX_REFS) return void toast(`En fazla ${MAX_REFS} referans eklenebilir.`, 'error');
   const { canvas } = await blobToCanvas(file, 1536);
+  // Decoding took a moment: the image belongs to the project it was added to, and the limit holds for several at once.
+  if (project.value?.id !== pid || project.value.refs.length >= MAX_REFS) return;
   const png = hasTransparency(canvas);
   const blob = await canvasToBlob(canvas, png ? 'image/png' : 'image/jpeg', 0.9);
-  const ref: RefImage = { id: uid(), name: baseName(name), role, blob: putBlob(blob, canvas), thumb: thumbnail(canvas, 120), active: true };
+  if (project.value?.id !== pid || project.value.refs.length >= MAX_REFS) return;
+  const ref: RefImage = { id: uid(), name: baseName(name), role, blob: putBlob(blob, canvas), thumb: thumbnail(canvas, 120), active };
   updateProject((pp) => ({ ...pp, refs: [...pp.refs, ref] }));
-  return true;
+  return ref.id;
 }
 
 /** A name for something made from a pasted or dropped file; a machine-made file name becomes a plain word. */
@@ -87,7 +96,6 @@ const pieceName = (name: string) => {
  * otherwise the user says what it is for: a layer, a reference or a new project.
  */
 export async function incomingImage(file: Blob, name: string) {
-  if (locked.value) return toast('Süren işlem bitince tekrar dene.');
   if (!project.value || !doc.value) return void runTask('Fotoğraf açılıyor', () => openFile(file, name));
   try {
     const { canvas } = await blobToCanvas(file, 1024);
@@ -158,6 +166,9 @@ export async function setCompareReference(file: Blob) {
 
 // ---------------------------------------------------------------- video
 
+/** What a new clip ends on: a version of the project, a picture the user gave, or nothing. */
+export type EndFrame = { node: string } | { file: Blob; thumb: string; w: number; h: number } | null;
+
 export interface VideoOpts {
   prompt: string;
   duration: number;
@@ -169,8 +180,10 @@ export interface VideoOpts {
   pace: keyof typeof PACE | 'auto';
   /** What the sound should be, when audio is on. Also prompt wording. */
   sound: string;
-  /** A version of the project to end the clip on (the model's end_image), or '' for none. */
-  endNode: string;
+  /** The model's end_image. Nothing is set unless the user picks it. */
+  end: EndFrame;
+  /** Reference images that go with a new clip, as ids from the project's list. None unless the user picks them. */
+  refs: string[];
 }
 
 export const CAMERA = {
@@ -191,17 +204,52 @@ export const PACE = {
 } as const;
 
 // No size is set to begin with, so each model starts on its own.
-export const VIDEO_DEFAULTS: VideoOpts = { prompt: '', duration: 5, resolution: '', audio: true, camera: 'auto', pace: 'auto', sound: '', endNode: '' };
+export const VIDEO_DEFAULTS: VideoOpts = { prompt: '', duration: 5, resolution: '', audio: true, camera: 'auto', pace: 'auto', sound: '', end: null, refs: [] };
+
+/** A picture the user gave as the last frame, brought to a size and format every model takes. */
+export async function endFrameFrom(file: Blob): Promise<EndFrame> {
+  const { canvas } = await blobToCanvas(file, 2048);
+  return { file: await canvasToBlob(flattenOnWhite(canvas), 'image/jpeg', 0.93), thumb: thumbnail(canvas, 120), w: canvas.width, h: canvas.height };
+}
+
+export interface VideoPlan {
+  /** The reference images that go with the clip, in order. */
+  refs: RefImage[];
+  end: EndFrame;
+  /** True when the photo goes as the first reference and no first or last frame is set. */
+  asRefs: boolean;
+}
+
+/**
+ * How the photo, the end frame and the references go into a new clip for a model. The dialog shows this and the
+ * request is built from it, so what is on screen is what is sent.
+ */
+export function videoPlan(o: VideoOpts, m: VideoModel = videoModel.value, p: Project | null = project.value): VideoPlan {
+  const pool = p?.refs ?? [];
+  const wanted = m.refs ? o.refs.map((id) => pool.find((r) => r.id === id)).filter((r): r is RefImage => !!r) : [];
+  const asRefs = wanted.length > 0 && refsReplaceFrames(m);
+  const end = m.endFrame && !asRefs ? o.end : null;
+  return { refs: wanted.slice(0, videoRefRoom(m, !!end)), end, asRefs };
+}
+
+/** The sentence that tells the model what the reference images of a clip are. */
+function videoRefNote(plan: VideoPlan): string {
+  if (!plan.refs.length) return '';
+  // With frames in the request the model's own count of the images is not known, so the references are named in order.
+  if (!plan.asRefs) return ` Reference images, in the order given: ${plan.refs.map(refWord).join('; ')}. Use them only as a guide for what is asked.`;
+  const list = plan.refs.map((r, i) => `image ${i + 2} is ${refWord(r)}`).join('; ');
+  return ` Reference images: image 1 is the photo to bring to life, the video shows its scene and subject; ${list}. Use these only as a guide for what is asked.`;
+}
 
 /** The prompt that is sent: the user's own words, then whatever the controls add. With everything on auto the model decides. */
-export function videoPrompt(o: VideoOpts, mode: VideoItem['mode'] = 'generate'): string {
+export function videoPrompt(o: VideoOpts, mode: VideoItem['mode'] = 'generate', m: VideoModel = videoModel.value): string {
   const own = o.prompt.trim();
   const parts = [own || 'Bring this photo to life with natural motion that fits the scene'];
   if (mode !== 'video_edit') {
     if (o.camera !== 'auto') parts.push(CAMERA[o.camera][1]);
     if (o.pace !== 'auto') parts.push(PACE[o.pace][1]);
   }
-  if (o.audio && videoModel.value.audio && o.sound.trim()) parts.push(`Sound: ${o.sound.trim()}`);
+  if (o.audio && m.audio && o.sound.trim()) parts.push(`Sound: ${o.sound.trim()}`);
   return parts
     .map((x) => x.replace(/[,;:]+$/, ''))
     .map((x) => (/[.!?…]["'”’)\]]*$/.test(x) ? x : x + '.'))
@@ -209,52 +257,72 @@ export function videoPrompt(o: VideoOpts, mode: VideoItem['mode'] = 'generate'):
 }
 
 /** The request for the chosen video model. A clip made from the photo takes the photo's shape. */
-export const videoParams = (o: VideoOpts, mode: VideoItem['mode'] = 'generate') => videoRequest(o, mode, mode === 'generate' ? (doc.value ?? null) : null);
+export const videoParams = (o: VideoOpts, mode: VideoItem['mode'] = 'generate', m: VideoModel = videoModel.value) =>
+  videoRequest(o, mode, mode === 'generate' ? (doc.value ?? null) : null, m, mode === 'generate' && videoPlan(o, m).refs.length > 0);
 
 /** What a finished clip is remembered with: the values that were really sent. */
-function clipFacts(o: VideoOpts) {
-  const m = videoModel.value;
+function clipFacts(o: VideoOpts, m: VideoModel) {
   return { duration: fitDuration(m, o.duration), resolution: fitSize(m, o.resolution), audio: m.audio ? o.audio : undefined, model: m.id };
 }
 
-async function startFrame(t: TaskHandle): Promise<{ value: string; flat: Canvas }> {
-  const d = doc.value!;
+/**
+ * Adds a finished video to the project it was made for, and to no other. The editor is free while a clip is made,
+ * so another project may be open by now: the clip then goes into its own project in the browser store.
+ */
+async function keepVideo(pid: string | undefined, item: VideoItem) {
+  const add = (p: Project) => (p.videos.some((v) => v.id === item.id) ? p : { ...p, videos: [...p.videos, item] });
+  if (pid && project.value?.id === pid) {
+    updateProject(add);
+    return toast('Video hazır.');
+  }
+  const name = pid ? await persist.addVideo(pid, item) : null;
+  if (name == null) throw new Error('Video üretildi ama projesi artık açık değil ve tarayıcıda kayıtlı da değil. Video hesabındaki üretimlerde duruyor.');
+  // Opened again in the meantime: what is open was read before the clip was written.
+  if (project.value?.id === pid) updateProject(add);
+  toast(name ? `Video hazır, "${name}" projesine eklendi.` : 'Video hazır, kendi projesine eklendi.');
+}
+
+/** Turns the current image into a video. `shown` is the picture the dialog showed when the button was pressed. */
+export async function animate(t: TaskHandle, o: VideoOpts, approved: number, shown: Doc): Promise<VideoItem> {
+  // The model, the wording and the references are read here, at the click: the editor stays free while the clip is made.
+  const m = videoModel.value;
+  const p = project.value;
+  if (!p) throw new Error('Önce bir fotoğraf aç.');
+  const plan = videoPlan(o, m, p);
+  // Nothing the dialog showed is left out quietly.
+  if (o.end && !plan.end) throw new Error(m.endFrame ? 'Referans görsellerle birlikte son kare gönderilemiyor.' : `${m.name} son kare almıyor.`);
+  if (plan.refs.length < o.refs.length) throw new Error(m.refs ? 'Seçilen referans görsellerin hepsi bu isteğe sığmıyor.' : `${m.name} referans görsel almıyor.`);
+  const endNode = plan.end && 'node' in plan.end ? p.nodes[plan.end.node] : null;
+  if (plan.end && 'node' in plan.end && !endNode) throw new Error('Son kare için seçilen sürüm bulunamadı.');
+  const prompt = videoPrompt(o, 'generate', m) + videoRefNote(plan);
+  const facts = clipFacts(o, m);
+  await flushCommit();
+  // The picture is read together with whether it is a saved version: it may be edited again while the clip is made.
+  const d = doc.value;
+  if (!d || project.value?.id !== p.id) throw new Error('Bu sırada başka bir projeye geçildi, video başlatılmadı.');
+  // An edit can land while the dialog is open. The clip is made from the picture the button was pressed on, or not at all.
+  if (d !== shown) throw new Error('Fotoğraf bu sırada değişti, video başlatılmadı. Önizlemeye bakıp tekrar dene.');
+  const node = currentNode.value;
+  const key = !dirty.value && node ? 'frame:' + node.id : undefined;
+  const request = videoRequest(o, 'generate', d, m, plan.refs.length > 0);
   const flat = await flatten(d);
   const have = docRemote(d);
-  if (have) return { value: have.value, flat };
-  const blob = await canvasToBlob(flattenOnWhite(flat), 'image/jpeg', 0.93);
-  const node = currentNode.value;
-  const value = await uploadImage(blob, `mercek-kare-${Date.now()}.jpg`, !dirty.value && node ? 'frame:' + node.id : undefined, t.set);
-  return { value, flat };
-}
-
-/** Adds a finished video to the project it was made for, and to no other. */
-function keepVideo(pid: string | undefined, item: VideoItem) {
-  if (!pid || project.value?.id !== pid) throw new Error('Bu sırada başka bir projeye geçildiği için video eklenmedi. Video hesabındaki üretimlerde duruyor.');
-  updateProject((p) => ({ ...p, videos: [...p.videos, item] }));
-}
-
-/** Turns the current image into a video, using it as the first frame. */
-export async function animate(t: TaskHandle, o: VideoOpts, approved: number): Promise<VideoItem> {
-  await flushCommit();
-  const pid = project.value?.id;
-  if (o.endNode && !videoModel.value.endFrame) throw new Error(`${videoModel.value.name} son kare almıyor.`);
-  const { value, flat } = await startFrame(t);
-  const medias = [{ role: 'start_image', value }];
-  if (o.endNode) {
-    const n = project.value?.nodes[o.endNode];
-    if (!n) throw new Error('Son kare için seçilen sürüm bulunamadı.');
+  const photo = have ? have.value : await uploadImage(await canvasToBlob(flattenOnWhite(flat), 'image/jpeg', 0.93), `mercek-kare-${Date.now()}.jpg`, key, t.set);
+  const medias = [{ role: plan.asRefs ? 'image_references' : 'start_image', value: photo }];
+  if (plan.end) {
     t.set('Son kare hazırlanıyor');
-    const have = docRemote(n.doc);
-    const end = have ? have.value : await uploadImage(await canvasToBlob(flattenOnWhite(await flatten(n.doc)), 'image/jpeg', 0.93), `mercek-son-kare-${Date.now()}.jpg`, 'frame:' + n.id, t.set);
+    let end: string;
+    if (endNode) {
+      const there = docRemote(endNode.doc);
+      end = there ? there.value : await uploadImage(await canvasToBlob(flattenOnWhite(await flatten(endNode.doc)), 'image/jpeg', 0.93), `mercek-son-kare-${Date.now()}.jpg`, 'frame:' + endNode.id, t.set);
+    } else end = await uploadImage((plan.end as { file: Blob }).file, `mercek-son-kare-${Date.now()}.jpg`, undefined, t.set);
     medias.push({ role: 'end_image', value: end });
   }
-  const params = { ...videoParams(o), prompt: videoPrompt(o), medias };
-  const facts = clipFacts(o);
-  const jobs = await generate(t, 'video', params, 1, approved);
+  for (const value of await uploadRefs(t, plan.refs, p.id)) medias.push({ role: 'image_references', value });
+  const jobs = await generate(t, 'video', { ...request, prompt, medias }, 1, approved);
   const job = jobs[0];
   const item: VideoItem = { id: uid(), jobId: job.jobId, url: job.url!, prompt: o.prompt, mode: 'generate', ...facts, at: Date.now(), thumb: thumbnail(flat, 160), credits: jobs.spent };
-  keepVideo(pid, item);
+  await keepVideo(p.id, item);
   return item;
 }
 
@@ -262,18 +330,20 @@ export async function animate(t: TaskHandle, o: VideoOpts, approved: number): Pr
  * The request for editing or extending a clip, without its prompt. The clip is part of it because
  * an edit is priced by the clip's length: Higgsfield cannot quote one without it.
  */
-export const followUpParams = (o: VideoOpts, mode: 'video_edit' | 'video_extend', src: VideoItem) => ({ ...videoParams(o, mode), medias: [{ role: 'video_references', value: src.jobId }] });
+export const followUpParams = (o: VideoOpts, mode: 'video_edit' | 'video_extend', src: VideoItem, m: VideoModel = videoModel.value) => ({ ...videoParams(o, mode, m), medias: [{ role: 'video_references', value: src.jobId }] });
 
 /** Edits or extends an existing video with a new prompt. */
 export async function videoFollowUp(t: TaskHandle, src: VideoItem, mode: 'video_edit' | 'video_extend', o: VideoOpts, approved: number): Promise<VideoItem> {
+  // Read at the click, like a new clip.
+  const m = videoModel.value;
   const pid = project.value?.id;
-  if (!canFollowUp(videoModel.value, mode)) throw new Error(`${videoModel.value.name} bunu yapamıyor.`);
-  const params = { ...followUpParams(o, mode, src), prompt: videoPrompt(o, mode) };
-  const facts = clipFacts(o);
+  if (!canFollowUp(m, mode)) throw new Error(`${m.name} bunu yapamıyor.`);
+  const params = { ...followUpParams(o, mode, src, m), prompt: videoPrompt(o, mode, m) };
+  const facts = clipFacts(o, m);
   const jobs = await generate(t, 'video', params, 1, approved);
   const job = jobs[0];
   const item: VideoItem = { id: uid(), jobId: job.jobId, url: job.url!, prompt: o.prompt, mode, ...facts, duration: mode === 'video_edit' ? src.duration : facts.duration, at: Date.now(), thumb: src.thumb, credits: jobs.spent };
-  keepVideo(pid, item);
+  await keepVideo(pid, item);
   return item;
 }
 
@@ -354,8 +424,13 @@ export const regenParams = (o: RegenExport) => imageParams({ resolution: o.resol
 
 /** Regenerates the image at a higher resolution or another format. Returns the finished file's address. */
 export async function exportRegen(t: TaskHandle, o: RegenExport, approved: number): Promise<{ project: string; url: string; fileName: string }> {
+  // The request is built at the click, for the model that is chosen then; the picture is read once it is saved.
+  const request = regenParams(o);
+  const asked = !!imageModel.value.formats[o.format];
+  const pid = project.value?.id ?? '';
   await flushCommit();
-  const d = doc.value!;
+  const d = doc.value;
+  if (!d || (project.value?.id ?? '') !== pid) throw new Error('Bu sırada başka bir projeye geçildi, dosya üretilmedi.');
   const flat = await flatten(d);
   let value = docRemote(d)?.value;
   if (!value) {
@@ -363,9 +438,7 @@ export async function exportRegen(t: TaskHandle, o: RegenExport, approved: numbe
     const blob = await canvasToBlob(flat, png ? 'image/png' : 'image/jpeg', 0.95);
     value = await uploadImage(blob, `mercek-${Date.now()}.${png ? 'png' : 'jpg'}`, undefined, t.set);
   }
-  const params = { ...regenParams(o), prompt: PROMPTS.upscale, medias: [{ role: 'image_references', value }] };
-  const pid = project.value?.id ?? '';
-  const asked = !!imageModel.value.formats[o.format];
+  const params = { ...request, prompt: PROMPTS.upscale, medias: [{ role: 'image_references', value }] };
   const [job] = await generate(t, 'image', params, 1, approved);
   if (!okUrl(job.url)) throw new Error('Üretilen dosyanın adresi alınamadı, dosya hesabındaki üretimlerde duruyor.');
   // The extension is the format that was asked for. A model that takes no format gives its own; only a known
@@ -374,7 +447,7 @@ export async function exportRegen(t: TaskHandle, o: RegenExport, approved: numbe
   const file = { project: pid, url: job.url, fileName: `${safeName((job.fileName ?? '').replace(/\.[a-z0-9]+$/i, ''), 'mercek')}.${ext}` };
   // Kept outside the dialog: closing it must not lose a file that was paid for.
   lastExport.value = file;
-  toast('Dosya hazır, Dışa aktar penceresinde duruyor.');
+  toast(project.value?.id === pid ? 'Dosya hazır, Dışa aktar penceresinde duruyor.' : 'Dosya hazır. Projesi açık değil, dosya hesabındaki üretimlerde duruyor.');
   return file;
 }
 
@@ -395,6 +468,7 @@ export async function fetchFile(url: string): Promise<Blob | null> {
 // ---------------------------------------------------------------- layers
 
 export function duplicateLayer(id: string) {
+  if (locked.value) return;
   const copyId = uid();
   mutate((d) => {
     const i = d.layers.findIndex((l) => l.id === id);
@@ -457,6 +531,7 @@ export function showLayers(ids: string[], visible: boolean) {
 }
 
 export function reorderLayer(id: string, to: number) {
+  if (locked.value) return;
   mutate((d) => {
     const i = d.layers.findIndex((l) => l.id === id);
     if (i < 0) return;

@@ -13,7 +13,7 @@ import { incomingImage } from '../app/media';
 import type { Layer } from '../app/model';
 import {
   activeLayer, brushSize, commit, compare, compareRef, dirty, doc, drawDoc, drawLayer, editingText, expandFrame, fitTo, fitView, flatten, flattenNode, flushCommit, locked,
-  patchLayer, peekCanvas, project, redrawTick, runTask, selection, selMode, theme, toast, tolerance, tool, toDoc, view, viewport, zoomAt, type SelMode,
+  patchLayer, peekCanvas, project, redrawTick, runTask, selection, selMode, theme, toast, tolerance, tool, toDoc, view, viewport, zoomAt, type SelMode, type TaskHandle,
 } from '../app/store';
 
 type Drag =
@@ -430,8 +430,8 @@ export function Workspace() {
     const t = tool.value;
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     if (editingText.value) finishText();
-    // While an operation runs the picture can be looked at, not changed.
-    if (space.current || e.button === 1 || t === 'hand' || locked.value) {
+    // While an operation holds the picture it can be looked at and selected in, not moved around.
+    if (space.current || e.button === 1 || t === 'hand' || (locked.value && t === 'move')) {
       drag.current = { kind: 'pan', sx: e.clientX, sy: e.clientY, vx: view.value.x, vy: view.value.y };
       return;
     }
@@ -468,7 +468,7 @@ export function Workspace() {
       return;
     }
     if (t === 'text') {
-      const hit = [...d.layers].reverse().find((l) => l.visible && l.kind === 'text' && hitLayer(l, p.x, p.y));
+      const hit = locked.value ? undefined : [...d.layers].reverse().find((l) => l.visible && l.kind === 'text' && hitLayer(l, p.x, p.y));
       if (hit) {
         activeLayer.value = hit.id;
         if (!hit.locked) drag.current = { kind: 'layer', id: hit.id, sx: p.x, sy: p.y, lx: hit.x, ly: hit.y, moved: false };
@@ -556,7 +556,7 @@ export function Workspace() {
     const d = doc.value;
     if (!dr || !d) return;
     if (dr.kind === 'layer' || dr.kind === 'scale' || dr.kind === 'rotate') {
-      if (dr.moved) commit(dr.kind === 'layer' ? 'Katman taşındı' : dr.kind === 'scale' ? 'Katman boyutlandı' : 'Katman döndürüldü');
+      if (dr.moved && !locked.value) commit(dr.kind === 'layer' ? 'Katman taşındı' : dr.kind === 'scale' ? 'Katman boyutlandı' : 'Katman döndürüldü');
       return;
     }
     if (dr.kind === 'brush') {
@@ -590,7 +590,8 @@ export function Workspace() {
       const target = small ? { x: dr.x0, y: dr.y0 } : r;
       const mode = dr.mode;
       schedule();
-      runTask('Nesne seçimi', async (t) => {
+      // Finding an object only writes the selection, so it runs next to an operation on the picture.
+      const pick = async (t: TaskHandle) => {
         t.set('Nesne bulunuyor');
         await flushCommit();
         const pid = project.value?.id;
@@ -599,10 +600,12 @@ export function Workspace() {
         const res = await smartSelect(flat, target, tolerance.value, grabCut);
         // The answer belongs to the picture it was asked for; on any other it is dropped.
         const now = doc.value;
-        if (project.value?.id !== pid || project.value?.current !== nid || !now || now.w !== d.w || now.h !== d.h) return;
+        if (project.value?.id !== pid || !now) return;
+        if (project.value?.current !== nid || now.w !== d.w || now.h !== d.h) return toast('Bu sırada fotoğraf değişti, nesneyi yeniden seç.');
         selection.value = combine(selection.value, res.mask, mode);
         if (!res.refined) toast('Bulut seçimi kullanılamadı, benzer renkli bölge seçildi.');
-      });
+      };
+      runTask('Nesne seçimi', pick, { side: true, only: 'select' });
     }
   }
 
@@ -622,7 +625,8 @@ export function Workspace() {
     const id = editingText.value;
     editingText.value = null;
     const l = doc.value?.layers.find((x) => x.id === id);
-    if (!l) return;
+    // An operation that holds the picture saves it itself when it ends; a version made here would send its result astray.
+    if (!l || locked.value) return;
     if (!l.text?.content.trim()) {
       const d = doc.value!;
       doc.value = { ...d, layers: d.layers.filter((x) => x.id !== id) };
@@ -637,7 +641,6 @@ export function Workspace() {
     e.preventDefault();
     setDropping(false);
     const f = Array.from(e.dataTransfer?.files ?? []).find((x) => x.type.startsWith('image/'));
-    if (locked.value) return toast('Süren işlem bitince tekrar dene.');
     if (!f) return toast('Bırakılan dosya bir görsel değil.', 'error');
     await incomingImage(f, f.name);
   };

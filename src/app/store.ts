@@ -45,12 +45,27 @@ export interface Task {
   title: string;
   status: string;
   started: number;
+  /**
+   * 'doc' for an operation whose result goes into the picture: one at a time, and the picture holds still until it ends.
+   * 'side' for one that leaves the picture alone (a video, an export file, a selection): these run next to anything else.
+   */
+  scope: 'doc' | 'side';
+  /** Side operations with the same name here do not run twice at once. */
+  only?: string;
+  /** Waits for a job at Higgsfield, so it counts towards the limit on those. */
+  job?: boolean;
   /** Stops watching. A job already submitted keeps running at Higgsfield. */
   cancel?: () => void;
 }
 export const tasks = signal<Task[]>([]);
-/** True while an operation runs. The document is not editable then, so a result always lands on the version it was made for. */
-export const locked = computed(() => tasks.value.length > 0);
+/**
+ * True while an operation on the picture runs. Layers and versions are not editable then, so its result always lands
+ * on the version it was made for. Everything that is not the picture (the selection, the tools, what is typed for the
+ * next edit, videos, exports) stays usable: an operation reads all it needs at the click that starts it.
+ */
+export const locked = computed(() => tasks.value.some((t) => t.scope === 'doc'));
+/** How many jobs may be waited for at once beside the editor. Each one keeps asking Higgsfield for its status. */
+const MAX_JOBS = 6;
 
 export interface FoundText {
   text: string;
@@ -87,6 +102,15 @@ export const dialog = signal<Dialog>(null);
 export interface TaskHandle {
   set(status: string): void;
   signal: AbortSignal;
+  /** Called once the operation's job is on its way to Higgsfield. */
+  sent?: () => void;
+}
+
+export interface TaskOpts {
+  side?: boolean;
+  only?: string;
+  job?: boolean;
+  sent?: () => void;
 }
 
 /** Runs an operation with a visible, real status line. Errors become a toast; state is left as it was. */
@@ -98,19 +122,21 @@ export class Cancelled extends Error {
   }
 }
 
-export async function runTask<T>(title: string, fn: (t: TaskHandle) => Promise<T>): Promise<T | undefined> {
-  // One operation at a time: a second one could change the document under the first.
-  if (tasks.value.length) {
-    toast('Süren işlem bitince tekrar dene.');
+export async function runTask<T>(title: string, fn: (t: TaskHandle) => Promise<T>, o: TaskOpts = {}): Promise<T | undefined> {
+  const side = tasks.value.filter((t) => t.scope === 'side');
+  const full = !!o.side && !!o.job && side.filter((t) => t.job).length >= MAX_JOBS;
+  // One operation on the picture at a time: a second one could change the document under the first.
+  if (o.side ? full || (o.only != null && side.some((t) => t.only === o.only)) : locked.value) {
+    toast(full ? `Aynı anda en fazla ${MAX_JOBS} üretim arka planda çalışır. Biri bitince tekrar dene.` : 'Süren işlem bitince tekrar dene.');
     return undefined;
   }
   const id = uid();
   const ac = new AbortController();
-  const task: Task = { id, title, status: 'Başlıyor', started: Date.now(), cancel: () => ac.abort() };
+  const task: Task = { id, title, status: 'Başlıyor', started: Date.now(), scope: o.side ? 'side' : 'doc', only: o.only, job: o.job, cancel: () => ac.abort() };
   tasks.value = [...tasks.value, task];
   const set = (status: string) => (tasks.value = tasks.value.map((t) => (t.id === id ? { ...t, status } : t)));
   try {
-    return await fn({ set, signal: ac.signal });
+    return await fn({ set, signal: ac.signal, sent: o.sent });
   } catch (e: any) {
     if (e?.name === 'PriceChanged') throw e;
     // A stop the user asked for has already been reported. Anything else is shown, stopped or not.
@@ -119,6 +145,14 @@ export async function runTask<T>(title: string, fn: (t: TaskHandle) => Promise<T
   } finally {
     tasks.value = tasks.value.filter((t) => t.id !== id);
   }
+}
+
+/**
+ * Starts an operation that leaves the picture alone and returns as soon as its job is on its way (or it ended before
+ * that); the rest goes on by itself. A refused price is passed on, so the button that started it can show the new one.
+ */
+export function startSide(title: string, fn: (t: TaskHandle) => Promise<unknown>, only?: string): Promise<void> {
+  return new Promise((ok, fail) => void runTask(title, fn, { side: true, job: true, only, sent: ok }).then(() => ok(), fail));
 }
 
 // ---------------------------------------------------------------- bitmaps
@@ -431,6 +465,8 @@ let coalesceTimer: ReturnType<typeof setTimeout> | undefined;
 
 /** Commits after a short pause, merging a run of the same small change into one version. */
 export function commitSoon(label: string, key: string) {
+  // Controls call this after `patchLayer`, which changed nothing while an operation holds the picture.
+  if (locked.value) return;
   dirty.value = true;
   if (coalesceKey && coalesceKey !== key) flushCommit();
   coalesceKey = key;
@@ -531,8 +567,8 @@ function stepSelection(from: typeof selPast, to: typeof selPast): boolean {
 }
 
 export async function undo() {
-  if (locked.value) return;
-  if (stepSelection(selPast, selFuture)) return;
+  // A selection step is not a change to the picture, so it works while an operation holds the picture.
+  if (stepSelection(selPast, selFuture) || locked.value) return;
   await flushCommit();
   const p = project.value;
   const n = currentNode.value;
@@ -547,8 +583,7 @@ export async function undo() {
 }
 
 export async function redo() {
-  if (locked.value) return;
-  if (stepSelection(selFuture, selPast)) return;
+  if (stepSelection(selFuture, selPast) || locked.value) return;
   await flushCommit();
   const p = project.value;
   if (!p) return;
@@ -627,6 +662,8 @@ export function mutate(fn: (d: Doc) => void, commitLabel?: string) {
 }
 
 export function patchLayer(id: string, patch: Partial<Layer>) {
+  // Every change a control makes to a layer comes through here; none gets in while an operation holds the picture.
+  if (locked.value) return;
   mutate((d) => {
     const l = d.layers.find((x) => x.id === id);
     if (!l) return;

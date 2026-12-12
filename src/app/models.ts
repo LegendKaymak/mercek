@@ -100,6 +100,12 @@ export interface VideoModel {
   ratios: string[];
   /** Takes `end_image` next to `start_image`. */
   endFrame: boolean;
+  /**
+   * Reference images. `max` is how many images one request may carry, the photo and an end frame included.
+   * `withFrames` is false for a model that takes either frames or references: with references the photo goes
+   * as the first of them and no first or last frame is set. `mode` is the model's `mode` value for such a request.
+   */
+  refs?: { max: number; withFrames: boolean; mode?: string };
   /** The model's `mode` value for each kind of request. A kind that is missing is not offered; a model without the parameter has none. */
   modes?: { generate: string; edit?: string; extend?: string };
   /** Sent only when extending. */
@@ -110,10 +116,11 @@ export interface VideoModel {
 const WAN_RATIOS = ['auto', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'];
 const P = { param: 'resolution' as const, options: ['480p', '720p', '1080p'], initial: '720p' };
 const WAN_MODES = { generate: 'generate', edit: 'video_edit', extend: 'video_extend' };
+const WAN_REFS = { max: 50, withFrames: false };
 
 export const VIDEO_MODELS: VideoModel[] = [
-  { id: 'happy_wan', name: 'Happy Wan', duration: { min: 2, max: 45 }, size: P, audio: true, ratios: WAN_RATIOS, endFrame: true, modes: WAN_MODES },
-  { id: 'happy_wan_prime', name: 'Happy Wan Prime', duration: { min: 2, max: 45 }, size: P, audio: true, ratios: WAN_RATIOS, endFrame: true, modes: WAN_MODES },
+  { id: 'happy_wan', name: 'Happy Wan', duration: { min: 2, max: 45 }, size: P, audio: true, ratios: WAN_RATIOS, endFrame: true, modes: WAN_MODES, refs: WAN_REFS },
+  { id: 'happy_wan_prime', name: 'Happy Wan Prime', duration: { min: 2, max: 45 }, size: P, audio: true, ratios: WAN_RATIOS, endFrame: true, modes: WAN_MODES, refs: WAN_REFS },
   {
     id: 'seedance_2_5',
     name: 'Seedance 2.5',
@@ -125,6 +132,8 @@ export const VIDEO_MODELS: VideoModel[] = [
     endFrame: true,
     modes: { generate: 'omni_reference', edit: 'video_edit', extend: 'video_extension' },
     extend: { extension_mode: 'forward' },
+    // Its references go next to the first and last frame, 30 images in all.
+    refs: { max: 30, withFrames: true },
     fixed: { use_unlim: false },
   },
   {
@@ -136,10 +145,12 @@ export const VIDEO_MODELS: VideoModel[] = [
     ratios: ['auto', '21:9', '16:9', '9:16', '1:1'],
     endFrame: true,
     modes: { generate: 'image-to-video', edit: 'video-edit' },
+    // In image-to-video its extra images are frames in between, so references go in its reference mode.
+    refs: { max: 10, withFrames: false, mode: 'reference-to-video' },
   },
   { id: 'veo3_1', name: 'Veo 3.1', duration: [4, 6, 8], size: { param: 'quality', options: ['basic', 'high', 'ultra'], initial: 'basic' }, audio: false, ratios: ['16:9', '9:16'], endFrame: false },
-  { id: 'wan3_0', name: 'Wan 3.0', duration: { min: 2, max: 30 }, size: P, audio: true, ratios: ['auto', '16:9', '9:16', '1:1', '4:3', '3:4'], endFrame: true },
-  { id: 'magi_2', name: 'MAGI-2', duration: { min: 4, max: 30 }, size: { param: 'resolution', options: ['1080p'], initial: '1080p' }, audio: true, ratios: ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'], endFrame: true },
+  { id: 'wan3_0', name: 'Wan 3.0', duration: { min: 2, max: 30 }, size: P, audio: true, ratios: ['auto', '16:9', '9:16', '1:1', '4:3', '3:4'], endFrame: true, refs: { max: 10, withFrames: false } },
+  { id: 'magi_2', name: 'MAGI-2', duration: { min: 4, max: 30 }, size: { param: 'resolution', options: ['1080p'], initial: '1080p' }, audio: true, ratios: ['21:9', '16:9', '4:3', '1:1', '3:4', '9:16'], endFrame: true, refs: { max: 10, withFrames: false } },
 ];
 
 // ---------------------------------------------------------------- choice
@@ -168,15 +179,16 @@ const videoId = signal(saved('mercek.videoModel', VIDEO_MODELS));
 export const imageModel = computed(() => IMAGE_MODELS.find((m) => m.id === imageId.value) ?? IMAGE_MODELS[0]);
 export const videoModel = computed(() => VIDEO_MODELS.find((m) => m.id === videoId.value) ?? VIDEO_MODELS[0]);
 
-// A running operation was priced for the model it started with, so the choice holds still until it ends.
+// An operation on the picture can ask the image model twice, so the choice holds still until it ends.
 export function setImageModel(id: string) {
   if (locked.value || !IMAGE_MODELS.some((m) => m.id === id)) return;
   imageId.value = id;
   keep('mercek.imageModel', id);
 }
 
+// A video request is built in full at the click that starts it, so the next one may go to another model at once.
 export function setVideoModel(id: string) {
-  if (locked.value || !VIDEO_MODELS.some((m) => m.id === id)) return;
+  if (!VIDEO_MODELS.some((m) => m.id === id)) return;
   videoId.value = id;
   keep('mercek.videoModel', id);
 }
@@ -242,16 +254,19 @@ const ratioValue = (name: string) => {
   return a / b;
 };
 
-/** The aspect ratio that is sent for a photo: 'auto' when the model follows the first frame, otherwise its nearest one. */
-export function videoRatio(m: VideoModel, shape: { w: number; h: number }): string {
-  if (m.ratios.includes('auto')) return 'auto';
+/**
+ * The aspect ratio that is sent for a photo: 'auto' when the model follows the first frame, otherwise its nearest
+ * one. `named` asks for a named ratio in any case: a clip whose photo goes as a reference has no first frame to follow.
+ */
+export function videoRatio(m: VideoModel, shape: { w: number; h: number }, named = false): string {
+  if (!named && m.ratios.includes('auto')) return 'auto';
   const r = shape.w / shape.h;
-  return m.ratios.reduce((best, x) => (Math.abs(Math.log(ratioValue(x) / r)) < Math.abs(Math.log(ratioValue(best) / r)) ? x : best));
+  return m.ratios.filter((x) => x !== 'auto').reduce((best, x) => (Math.abs(Math.log(ratioValue(x) / r)) < Math.abs(Math.log(ratioValue(best) / r)) ? x : best));
 }
 
 /** True when the model's nearest ratio is not the photo's own, so the video comes out in another shape. */
-export function reshapes(m: VideoModel, shape: { w: number; h: number }): boolean {
-  const name = videoRatio(m, shape);
+export function reshapes(m: VideoModel, shape: { w: number; h: number }, named = false): boolean {
+  const name = videoRatio(m, shape, named);
   return name !== 'auto' && Math.abs(ratioValue(name) / (shape.w / shape.h) - 1) > 0.02;
 }
 
@@ -263,15 +278,28 @@ export interface VideoAsk {
   audio: boolean;
 }
 
-/** The parameters of a video request for the chosen model. `shape` is the photo's, for a clip made from it. */
-export function videoRequest(o: VideoAsk, kind: VideoKind, shape: { w: number; h: number } | null, m: VideoModel = videoModel.value): Record<string, unknown> {
+/** How many reference images a new clip can take next to the photo, and an end frame when one is set. */
+export function videoRefRoom(m: VideoModel, endFrame: boolean): number {
+  if (!m.refs) return 0;
+  // A model that takes either frames or references has no end frame once a reference is in.
+  return Math.max(0, m.refs.max - 1 - (endFrame && m.refs.withFrames ? 1 : 0));
+}
+
+/** True when a clip with references cannot keep its first and last frame: the photo then goes as a reference too. */
+export const refsReplaceFrames = (m: VideoModel) => !!m.refs && !m.refs.withFrames;
+
+/**
+ * The parameters of a video request for the chosen model. `shape` is the photo's, for a clip made from it;
+ * `refs` says that reference images go with it.
+ */
+export function videoRequest(o: VideoAsk, kind: VideoKind, shape: { w: number; h: number } | null, m: VideoModel = videoModel.value, refs = false): Record<string, unknown> {
   const p: Record<string, unknown> = { model: m.id };
-  if (m.modes) p.mode = kind === 'generate' ? m.modes.generate : kind === 'video_edit' ? m.modes.edit : m.modes.extend;
+  if (m.modes) p.mode = kind === 'generate' ? (refs && m.refs?.mode) || m.modes.generate : kind === 'video_edit' ? m.modes.edit : m.modes.extend;
   p[m.size.param] = fitSize(m, o.resolution);
   if (m.audio) p.generate_audio = o.audio;
   // An edit keeps the source clip's length, so no duration is sent for it.
   if (kind !== 'video_edit') p.duration = fitDuration(m, o.duration);
-  if (kind === 'generate' && shape) p.aspect_ratio = videoRatio(m, shape);
+  if (kind === 'generate' && shape) p.aspect_ratio = videoRatio(m, shape, refs && refsReplaceFrames(m));
   if (kind === 'video_extend') Object.assign(p, m.extend);
   return { ...p, ...m.fixed };
 }

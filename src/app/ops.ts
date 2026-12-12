@@ -9,9 +9,9 @@ import { capability } from '../hf/bridge';
 import { balance, isDone, quoteImage, quoteVideo, statusLabel, submit, waitJobs, type Job } from '../hf/tools';
 import { snapToPhoto } from '../img/select';
 import { downloadImage, grabCut, uploadImage } from '../hf/transport';
-import { defaultText, docRemote, imageLayer, isPlain, uid, type Doc, type Layer } from './model';
+import { defaultText, docRemote, imageLayer, isPlain, uid, type Doc, type Layer, type RefImage, type RefRole } from './model';
 import { imageModel, imageParams, missing, refRoom } from './models';
-import { activeLayer, Cancelled, commit, drawLayer, currentNode, dialog, dirty, doc, flatten, flushCommit, foundTexts, getBlob, getCanvas, measureText, mutate, project, putCanvas, selection, ticket, toast, updateProject, type FoundText, type TaskHandle } from './store';
+import { activeLayer, Cancelled, commit, drawLayer, currentNode, dialog, dirty, doc, flatten, flushCommit, foundTexts, getBlob, getCanvas, locked, measureText, mutate, project, putCanvas, selection, ticket, toast, updateProject, type FoundText, type TaskHandle } from './store';
 
 export { foundTexts, type FoundText };
 
@@ -80,6 +80,9 @@ export async function generate(t: TaskHandle, kind: 'image' | 'video', params: R
   t.set('Gönderiliyor');
   const sub = await submit(kind, Array.from({ length: count }, () => params));
   if (!sub.jobs.length) throw new Error(sub.failed[0]?.error ?? 'İş gönderilemedi.');
+  t.sent?.();
+  // Other buttons check their price against the balance, and more than one job can be on its way now.
+  refreshBalance();
   t.set(summary(sub.jobs));
   const done = await waitJobs(sub.jobs, (jobs) => t.set(summary(jobs)), t.signal);
   refreshBalance();
@@ -135,26 +138,50 @@ async function fetchResults(t: TaskHandle, jobs: Job[], maxSide: number): Promis
 
 // ---------------------------------------------------------------- references
 
-/** Uploads the active reference images (once each) and returns them as medias entries. */
-async function referenceMedias(t: TaskHandle, room: number, first = 2): Promise<{ medias: { role: string; value: string }[]; note: string }> {
-  const p = project.value;
-  const active = (p?.refs ?? []).filter((r) => r.active).slice(0, Math.max(0, room));
-  const medias: { role: string; value: string }[] = [];
-  const notes: string[] = [];
-  for (const [i, r] of active.entries()) {
-    let id = r.mediaId;
+/** The reference images that are switched on. An operation reads them once, at the click that starts it. */
+export const activeRefs = (): RefImage[] => (project.value?.refs ?? []).filter((r) => r.active);
+
+const REF_WORDS: Record<RefRole, string> = { ürün: 'product', nesne: 'object', karakter: 'character', stil: 'style' };
+/** What a reference image is, as a prompt says it: "a product reference", "an object reference". */
+export function refWord(r: RefImage): string {
+  const word = Object.prototype.hasOwnProperty.call(REF_WORDS, r.role) ? REF_WORDS[r.role] : 'object';
+  return `${/^[aeiou]/.test(word) ? 'an' : 'a'} ${word} reference`;
+}
+
+/** Uploads reference images of the project `pid`, once each, and returns their media ids in the same order. */
+export async function uploadRefs(t: TaskHandle, refs: RefImage[], pid: string | undefined = project.value?.id): Promise<string[]> {
+  const ids: string[] = [];
+  for (const r of refs) {
+    // The list was read when the operation started; an id that arrived since then is taken from its project,
+    // and only while that project is the open one.
+    const now = () => (project.value?.id === pid ? project.value?.refs.find((x) => x.id === r.id) : undefined);
+    let id = r.mediaId ?? now()?.mediaId;
     if (!id) {
-      id = await uploadImage(await getBlob(r.blob), `referans-${r.id}.png`, 'ref:' + r.id, t.set);
-      updateProject((pp) => ({ ...pp, refs: pp.refs.map((x) => (x.id === r.id ? { ...x, mediaId: id } : x)) }));
+      const got = (id = await uploadImage(await getBlob(r.blob), `referans-${r.id}.png`, 'ref:' + r.id, t.set));
+      // Remembered only in the project the image belongs to; another one may be open by now.
+      if (now()) updateProject((pp) => ({ ...pp, refs: pp.refs.map((x) => (x.id === r.id ? { ...x, mediaId: got } : x)) }));
     }
-    medias.push({ role: 'image_references', value: id });
-    const roles: Record<string, string> = { ürün: 'product', nesne: 'object', karakter: 'character', stil: 'style' };
-    notes.push(`image ${i + first} is a ${roles[r.role]} reference`);
+    ids.push(id);
   }
+  return ids;
+}
+
+/** Uploads the given reference images and returns them as medias entries, with the sentence that tells the model what they are. */
+async function referenceMedias(t: TaskHandle, refs: RefImage[], first = 2): Promise<{ medias: { role: string; value: string }[]; note: string }> {
+  const medias = (await uploadRefs(t, refs)).map((value) => ({ role: 'image_references', value }));
+  const notes = refs.map((r, i) => `image ${i + first} is ${refWord(r)}`);
   return { medias, note: notes.length ? ` Reference images: image 1 is the photo being edited; ${notes.join('; ')}. Use the references only as a guide for what is asked.` : '' };
 }
 
-const NO_REFS = { medias: [] as { role: string; value: string }[], note: '' };
+/**
+ * Clears the selection an operation worked with. One that was drawn while it ran, for the next edit,
+ * stays as long as it still fits the picture.
+ */
+function dropSelection(used: Canvas | null) {
+  const s = selection.value;
+  const d = doc.value;
+  if (s && (s === used || !d || s.width !== d.w || s.height !== d.h)) selection.value = null;
+}
 
 /** Stops an operation the chosen model cannot do, before anything is uploaded or priced. */
 function need(what: 'mask' | 'transparent') {
@@ -230,8 +257,8 @@ export interface RegionOpts {
   count: number;
   thinking?: string;
   extraGrow?: number;
-  /** False for an edit that only takes something away, where a reference image has nothing to say. */
-  refs?: boolean;
+  /** False for an edit that only takes something away, where a reference image has nothing to say. A list when the caller already read them. */
+  refs?: false | RefImage[];
   /** Runs on the result before it is committed, e.g. to add a text layer. */
   after?: (d: Doc) => void;
   /** Area to edit instead of the selection, with the box its price was quoted for. */
@@ -246,11 +273,13 @@ export interface RegionOpts {
  */
 export async function regionEdit(t: TaskHandle, o: RegionOpts): Promise<boolean> {
   need('mask');
+  // What the request is made of is read here, at the click: the selection and the references may change while it runs.
+  const sel = o.mask ?? selection.value;
+  const box = o.mask ? (o.box ?? bbox(o.mask)) : selBox.value;
+  const picked = o.refs === false ? [] : (o.refs ?? activeRefs()).slice(0, refRoom(true));
   await flushCommit();
   const tk = ticket();
   const d = doc.value;
-  const sel = o.mask ?? selection.value;
-  const box = o.mask ? (o.box ?? bbox(o.mask)) : selBox.value;
   if (!d || !sel || !box) throw new Error('Önce bir alan seç.');
   const plan = planRegion(d, box, o.extraGrow);
   const flat = await flatten(d);
@@ -261,7 +290,7 @@ export async function regionEdit(t: TaskHandle, o: RegionOpts): Promise<boolean>
     uploadCanvas(t, cropCanvas(flat, rect), 'mercek-alan'),
     uploadCanvas(t, maskFile(editMask, rect), 'mercek-maske', true),
   ]);
-  const refs = o.refs === false ? NO_REFS : await referenceMedias(t, refRoom(true));
+  const refs = await referenceMedias(t, picked);
   const params = {
     ...regionParams(plan, o.thinking),
     prompt: o.prompt + refs.note,
@@ -292,7 +321,7 @@ export async function regionEdit(t: TaskHandle, o: RegionOpts): Promise<boolean>
     activeLayer.value = layers[0].id;
   }
   // The edit is done with the area the user marked; leaving it on would hide the result.
-  if (!o.mask) selection.value = null;
+  if (!o.mask) dropSelection(sel);
   await commit(o.label, 'ai', jobs.spent);
   return true;
 }
@@ -327,6 +356,7 @@ const settlePad = (l: Layer) => Math.round(Math.max(24, Math.max(l.w, l.h) * l.s
  * redrawn; the result goes on top as a layer of its own.
  */
 export async function settleLayer(t: TaskHandle, id: string, approved: number, count: number, note: string): Promise<boolean> {
+  const refs = activeRefs();
   await flushCommit();
   const d = doc.value;
   const l = d?.layers.find((x) => x.id === id);
@@ -345,6 +375,7 @@ export async function settleLayer(t: TaskHandle, id: string, approved: number, c
     thinking: settleThinking(l),
     approved,
     count,
+    refs,
     mask,
     box: settleBox(l, d),
     // The lettering is redrawn in the patch above it; the flat original would show through its soft edge.
@@ -410,7 +441,8 @@ export interface FrameOpts {
   count: number;
   /** 'changes' keeps original pixels wherever the result did not really change; 'selection' keeps the selected subject's pixels. */
   keep?: 'changes' | 'selection';
-  extraMedia?: Canvas;
+  /** An area to point the model at: it gets a second copy of the photo with this outlined. */
+  mark?: Canvas;
 }
 
 /** Brings a result to the document's size when the shapes match; otherwise the result defines the new size. */
@@ -423,15 +455,18 @@ function fitResult(result: Canvas, d: Doc): { canvas: Canvas; sameFrame: boolean
 
 /** Edits the whole frame from a prompt and commits the result as a new single-layer version. */
 export async function frameEdit(t: TaskHandle, o: FrameOpts): Promise<boolean> {
+  // Read at the click, like everything else the request is made of.
+  const sel = selection.value;
+  const own = o.mark ? 2 : 1;
+  const picked = activeRefs().slice(0, refRoom(false, own));
   await flushCommit();
   const tk = ticket();
   const d = doc.value;
   if (!d) throw new Error('Önce bir fotoğraf aç.');
-  const sel = selection.value;
   const { value, flat } = await ensureRemote(t);
   const medias = [{ role: 'image_references', value }];
-  if (o.extraMedia) medias.push({ role: 'image_references', value: await uploadCanvas(t, o.extraMedia, 'mercek-isaret') });
-  const refs = await referenceMedias(t, refRoom(false, medias.length), medias.length + 1);
+  if (o.mark) medias.push({ role: 'image_references', value: await uploadCanvas(t, markedCopy(flat, o.mark), 'mercek-isaret') });
+  const refs = await referenceMedias(t, picked, own + 1);
   const params = { ...frameParams(d), prompt: o.prompt + refs.note, medias: [...medias, ...refs.medias] };
   const jobs = await generate(t, 'image', params, o.count, o.approved);
   const results = await fetchResults(t, jobs, Math.max(d.w, d.h, 2048));
@@ -464,8 +499,8 @@ export async function frameEdit(t: TaskHandle, o: FrameOpts): Promise<boolean> {
   // Prefer the ones in the photo's own shape, otherwise the shape most of them came back in.
   const sizes = new Map<string, number>();
   for (const f of finals) sizes.set(`${f.canvas.width}x${f.canvas.height}`, (sizes.get(`${f.canvas.width}x${f.canvas.height}`) ?? 0) + 1);
-  const own = `${d.w}x${d.h}`;
-  const size = sizes.has(own) ? own : [...sizes].sort((a, b) => b[1] - a[1])[0][0];
+  const same = `${d.w}x${d.h}`;
+  const size = sizes.has(same) ? same : [...sizes].sort((a, b) => b[1] - a[1])[0][0];
   const fits = finals.filter((f) => `${f.canvas.width}x${f.canvas.height}` === size);
   const { width: w, height: h } = fits[0].canvas;
   if (fits.length < finals.length) toast(`${finals.length - fits.length} seçenek farklı boyutta geldi, hesabındaki üretimlerde duruyor.`);
@@ -477,13 +512,13 @@ export async function frameEdit(t: TaskHandle, o: FrameOpts): Promise<boolean> {
     nd.layers = layers;
   });
   activeLayer.value = layers[0].id;
-  selection.value = null;
+  dropSelection(sel);
   await commit(o.label, 'ai', jobs.spent);
   return true;
 }
 
 /** A copy of the photo with the selection outlined in orange, to point the model at one object. */
-export function markedCopy(flat: Canvas, sel: Canvas): Canvas {
+function markedCopy(flat: Canvas, sel: Canvas): Canvas {
   const out = cloneCanvas(flat);
   const ctx = ctx2d(out);
   const w = Math.max(4, Math.round(Math.max(flat.width, flat.height) * 0.006));
@@ -529,6 +564,7 @@ async function subjectMatte(t: TaskHandle, d: Doc, approved: number, prompt = PR
 
 /** Removes the background, leaving the subject on transparency. */
 export async function removeBackground(t: TaskHandle, approved: number): Promise<void> {
+  const sel = selection.value;
   await flushCommit();
   const tk = ticket();
   const d = doc.value!;
@@ -543,7 +579,7 @@ export async function removeBackground(t: TaskHandle, approved: number): Promise
     nd.layers = [layer];
   });
   activeLayer.value = layer.id;
-  selection.value = null;
+  dropSelection(sel);
   if (!m.original) toast('Ön plan yeniden çizildi, kesilen görsel modelin çıktısı.');
   await commit('Arka plan kaldırıldı', 'ai', m.credits);
 }
@@ -617,7 +653,11 @@ export function separatePlan(d: Doc, box: Rect | null, what = ''): { cutoutParam
  * original pixels; only the holes behind them are generated, in one request.
  */
 export async function separateLayers(t: TaskHandle, approvedCutout: number, approvedFill: number, what = ''): Promise<void> {
-  const blocked = separateBlock(selBox.value);
+  // The selection is read here, at the click: another may be drawn for the next edit while this one runs.
+  // An emptied selection counts as none, which is also how the button quoted it.
+  const selRect = selBox.value;
+  const selected = selRect ? selection.value : null;
+  const blocked = separateBlock(selRect);
   if (blocked) throw new Error(blocked);
   await flushCommit();
   const tk = ticket();
@@ -625,9 +665,6 @@ export async function separateLayers(t: TaskHandle, approvedCutout: number, appr
   // Without a full-frame photo to work on, the visible layers are merged. The
   // merge stays local until the paid result is in, so a failure changes nothing.
   const { base, pixels: basePixels, above } = await photoBase(d);
-  // An emptied selection counts as none, which is also how the button quoted it.
-  const selRect = selBox.value;
-  const selected = selRect ? selection.value : null;
   if (selected && (selected.width !== d.w || selected.height !== d.h)) throw new Error('Seçim bu sürümle uyuşmuyor, yeniden seç.');
   // The objects are cut from the photo layer. Where another layer shows over it, the photo's pixels
   // are not what is on screen, so the request is refused here, before anything is spent.
@@ -748,7 +785,7 @@ export async function separateLayers(t: TaskHandle, approvedCutout: number, appr
       nd.layers.splice(nd.layers.indexOf(b) + 1, 0, ...objLayers);
     });
     activeLayer.value = objLayers[0].id;
-    selection.value = null;
+    dropSelection(selected);
     made = objLayers.length;
     heldMatte.value = null;
     if (redrawn) toast(`${redrawn} nesnenin kenarı fotoğrafa oturtulamadı, onlarda modelin çizdiği hali kullanıldı.`);
@@ -818,6 +855,8 @@ export const expandParams = (p: ExpandPlan) => imageParams({ resolution: resolut
 /** Extends the photo beyond its frame. The existing pixels are kept as they are. */
 export async function expand(t: TaskHandle, plan: ExpandPlan, approved: number, count: number, hint: string): Promise<boolean> {
   need('mask');
+  const sel = selection.value;
+  const picked = activeRefs().slice(0, refRoom(true));
   await flushCommit();
   const tk = ticket();
   const d = doc.value!;
@@ -857,7 +896,7 @@ export async function expand(t: TaskHandle, plan: ExpandPlan, approved: number, 
   }
   t.set('Kadraj hazırlanıyor');
   const [imgId, maskId] = await Promise.all([uploadCanvas(t, canvas, 'mercek-kadraj'), uploadCanvas(t, maskFile(mask), 'mercek-maske', true)]);
-  const refs = await referenceMedias(t, refRoom(true));
+  const refs = await referenceMedias(t, picked);
   const params = {
     ...expandParams(plan),
     prompt: PROMPTS.expand + (hint.trim() ? ` In the new area: ${hint.trim()}.` : '') + refs.note,
@@ -889,7 +928,7 @@ export async function expand(t: TaskHandle, plan: ExpandPlan, approved: number, 
     nd.layers = layers;
   });
   activeLayer.value = layers[0].id;
-  selection.value = null;
+  dropSelection(sel);
   await commit(`Genişletildi (${plan.ratio})`, 'ai', jobs.spent);
   if (k < 1) toast(`Kadraj çalışma boyutunu aştığı için ${W}×${H} piksele küçültüldü.`);
   return true;
@@ -936,7 +975,7 @@ export async function detectText(t: TaskHandle): Promise<void> {
 
 export function addTextLayer(x?: number, y?: number, content?: string, size?: number, color?: string): Layer | null {
   const d = doc.value;
-  if (!d) return null;
+  if (!d || locked.value) return null;
   const text = defaultText(Math.round(size ?? Math.max(24, d.h * 0.07)));
   if (content) text.content = content;
   if (color) text.color = color;

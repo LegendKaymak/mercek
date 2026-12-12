@@ -3,7 +3,7 @@
 // IndexedDB, `storage` says so and projects live for the session only.
 import { signal } from '@preact/signals';
 import { okUrl } from '../hf/tools';
-import type { Project } from './model';
+import type { Project, VideoItem } from './model';
 
 export const storage = signal<'checking' | 'browser' | 'none'>('checking');
 
@@ -79,14 +79,24 @@ export async function loadBlob(key: string): Promise<Blob | undefined> {
 let timer: ReturnType<typeof setTimeout> | undefined;
 let waiting: Project | null = null;
 
-async function write(p: Project) {
-  const db = await open();
-  if (!db) return;
-  try {
-    await tx(db, 'projects', 'readwrite', (s) => s.put(JSON.parse(JSON.stringify(p))));
-  } catch {
-    storage.value = 'none';
-  }
+// Project writes go one after another, so one that reads a project first cannot be overtaken by an older copy.
+let writes: Promise<unknown> = Promise.resolve();
+const inTurn = <T>(fn: () => Promise<T>): Promise<T> => {
+  const run = writes.then(fn);
+  writes = run.catch(() => {});
+  return run;
+};
+
+function write(p: Project) {
+  return inTurn(async () => {
+    const db = await open();
+    if (!db) return;
+    try {
+      await tx(db, 'projects', 'readwrite', (s) => s.put(JSON.parse(JSON.stringify(p))));
+    } catch {
+      storage.value = 'none';
+    }
+  });
 }
 
 /** Writes the project that is waiting to be saved, now. */
@@ -112,12 +122,15 @@ if (typeof window !== 'undefined') {
   document.addEventListener('visibilitychange', () => document.visibilityState === 'hidden' && flushSave());
 }
 
-export async function loadProject(id: string): Promise<Project | null> {
+async function readProject(id: string): Promise<Project | null> {
   const db = await open();
   if (!db) return null;
   const p = (await tx<Project | undefined>(db, 'projects', 'readonly', (s) => s.get(id)).catch(() => undefined)) ?? null;
   return p ? clean(p) : null;
 }
+
+/** Reads a stored project, after every write that is under way. */
+export const loadProject = (id: string): Promise<Project | null> => inTurn(() => readProject(id));
 
 /**
  * Stored projects are read back as data, not trusted: addresses that end up in
@@ -167,26 +180,60 @@ export async function listProjects(): Promise<ProjectSummary[]> {
     .sort((a, b) => b.updated - a.updated);
 }
 
-export async function renameProject(id: string, name: string) {
-  const db = await open();
-  const p = await loadProject(id);
-  if (!db || !p) return;
-  await tx(db, 'projects', 'readwrite', (s) => s.put({ ...p, name }));
+/**
+ * Adds a finished video to a stored project that is not the open one, and returns that project's name.
+ * Null when the project is not in the store.
+ */
+export function addVideo(id: string, v: VideoItem): Promise<string | null> {
+  // A save of that project may still be waiting for its pause; it goes first.
+  if (waiting?.id === id) flushSave();
+  return inTurn(async () => {
+    const db = await open();
+    if (!db) return null;
+    // Read and written in one transaction, so nothing else changes the project in between.
+    return new Promise<string | null>((resolve) => {
+      let name: string | null = null;
+      const t = db.transaction('projects', 'readwrite');
+      const store = t.objectStore('projects');
+      const req = store.get(id);
+      req.onsuccess = () => {
+        const p = req.result as Project | undefined;
+        if (!p) return;
+        const videos = Array.isArray(p.videos) ? p.videos : [];
+        if (!videos.some((x) => x?.id === v.id)) store.put(JSON.parse(JSON.stringify({ ...p, videos: [...videos, v], updated: Date.now() })));
+        name = String(p.name ?? '');
+      };
+      t.oncomplete = () => resolve(name);
+      t.onerror = () => resolve(null);
+      t.onabort = () => resolve(null);
+    });
+  });
 }
 
-export async function deleteProject(id: string) {
-  const db = await open();
-  const p = await loadProject(id);
-  if (!db || !p) return;
-  const keys = new Set<string>();
-  for (const n of Object.values(p.nodes)) for (const l of n.doc.layers) if (l.blob) keys.add(l.blob);
-  for (const r of p.refs) keys.add(r.blob);
-  await new Promise<void>((resolve) => {
-    const t = db.transaction(['projects', 'blobs'], 'readwrite');
-    t.objectStore('projects').delete(id);
-    for (const k of keys) t.objectStore('blobs').delete(k);
-    t.oncomplete = () => resolve();
-    t.onerror = () => resolve();
-    t.onabort = () => resolve();
+export function renameProject(id: string, name: string) {
+  return inTurn(async () => {
+    const db = await open();
+    const p = await readProject(id);
+    if (!db || !p) return;
+    await tx(db, 'projects', 'readwrite', (s) => s.put({ ...p, name }));
+  });
+}
+
+export function deleteProject(id: string) {
+  return inTurn(async () => {
+    const db = await open();
+    const p = await readProject(id);
+    if (!db || !p) return;
+    const keys = new Set<string>();
+    for (const n of Object.values(p.nodes)) for (const l of n.doc.layers) if (l.blob) keys.add(l.blob);
+    for (const r of p.refs) keys.add(r.blob);
+    await new Promise<void>((resolve) => {
+      const t = db.transaction(['projects', 'blobs'], 'readwrite');
+      t.objectStore('projects').delete(id);
+      for (const k of keys) t.objectStore('blobs').delete(k);
+      t.oncomplete = () => resolve();
+      t.onerror = () => resolve();
+      t.onabort = () => resolve();
+    });
   });
 }
