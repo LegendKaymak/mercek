@@ -30,10 +30,17 @@ export const safeName = (s: string, fallback: string) =>
     .replace(/^\.+/, '')
     .slice(0, 120) || fallback;
 
+/** Says so when a photo is worked on smaller than it is; `where` is the place that still has the original. */
+function noteShrunk(r: { canvas: Canvas; fullW: number; fullH: number }, where: string) {
+  if (r.fullW > r.canvas.width) toast(`Çalışma kopyası ${r.canvas.width}×${r.canvas.height}. Orijinal ${r.fullW}×${r.fullH} ${where} duruyor.`);
+}
+
 export async function openFile(file: Blob, name = 'Adsız') {
-  const { canvas, fullW } = await blobToCanvas(file, 4096);
+  const r = await blobToCanvas(file, 4096);
+  const { canvas, fullW } = r;
   // Keep the file itself when it was not downscaled, so the original stays bit-exact.
   await newProject(baseName(name), canvas, fullW === canvas.width ? { blob: file } : {});
+  noteShrunk(r, 'dosyanda');
 }
 
 export async function openUrl(url: string, t: TaskHandle) {
@@ -46,6 +53,7 @@ export async function openUrl(url: string, t: TaskHandle) {
   if (parsed.protocol !== 'https:') throw new Error('Yalnızca https adresleri açılabilir.');
   const r = await downloadImage(parsed.href, workMax(), t.set);
   await newProject(baseName(parsed.pathname.split('/').pop() ?? ''), r.canvas, {});
+  noteShrunk(r, 'adresinde');
 }
 
 export async function openLibraryItem(item: LibItem, t: TaskHandle) {
@@ -57,7 +65,7 @@ export async function openLibraryItem(item: LibItem, t: TaskHandle) {
   const r = await downloadImage(item.url, workMax(), t.set);
   // The library item can stand in for the image in later requests, so nothing has to be uploaded again.
   await newProject(baseName(item.name), r.canvas, { remote: { value: item.id, url: item.url } });
-  if (r.fullW > r.canvas.width) toast(`Çalışma kopyası ${r.canvas.width}×${r.canvas.height}. Orijinal ${r.fullW}×${r.fullH} Higgsfield'de duruyor.`);
+  noteShrunk(r, "Higgsfield'de");
 }
 
 // ---------------------------------------------------------------- references

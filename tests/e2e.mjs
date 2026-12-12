@@ -63,20 +63,20 @@ const maskCorner = async () => {
   }, png.toString('base64'));
 };
 /** Pastes a small picture, the way a browser hands over a copied image. */
-const paste = () =>
-  page.evaluate(async () => {
+const paste = (w = 320, h = 200) =>
+  page.evaluate(async ([w, h]) => {
     const c = document.createElement('canvas');
-    c.width = 320;
-    c.height = 200;
+    c.width = w;
+    c.height = h;
     const g = c.getContext('2d');
     g.fillStyle = '#c02a5a';
-    g.fillRect(0, 0, 320, 200);
+    g.fillRect(0, 0, w, h);
     const blob = await new Promise((r) => c.toBlob(r, 'image/png'));
     const dt = new DataTransfer();
     dt.items.add(new File([blob], 'image.png', { type: 'image/png' }));
     // Like a real paste, it goes to whatever has focus.
     (document.activeElement ?? window).dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true }));
-  });
+  }, [w, h]);
 const sandboxCalls = { part: 0, sheet: 0 };
 let lastPrompt = '';
 page.on('console', (m) => {
@@ -606,6 +606,16 @@ try {
   await page.locator('.dialog .body').evaluate((el) => (el.scrollTop = el.scrollHeight));
   await shot('25-phone-animate');
   await page.keyboard.press('Escape');
+
+  // On a Turkish keyboard Shift+i is İ. Playwright has no such layout, so the key is sent by hand.
+  await page.keyboard.press('Control+a');
+  const inverted = await page.evaluate(() => !document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'İ', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true })));
+  check('the invert shortcut works on a Turkish keyboard', inverted);
+  // A photo over the working size is scaled down, and that is said.
+  await paste(5000, 100);
+  await page.locator('.dialog .btn', { hasText: 'Yeni proje olarak aç' }).click();
+  const told = await page.waitForFunction(() => [...document.querySelectorAll('.toast')].some((x) => /4096×82.*5000×100/.test(x.textContent)), null, { timeout: 10000 }).then(() => true, () => false);
+  check('opening a photo over the working size says so', told);
 } catch (e) {
   check('run completed', false, String(e?.message ?? e).split('\n')[0]);
   await shot('error').catch(() => {});
