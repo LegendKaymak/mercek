@@ -30,9 +30,9 @@ export const safeName = (s: string, fallback: string) =>
     .replace(/^\.+/, '')
     .slice(0, 120) || fallback;
 
-/** Says so when a photo is worked on smaller than it is; `where` is the place that still has the original. */
-function noteShrunk(r: { canvas: Canvas; fullW: number; fullH: number }, where: string) {
-  if (r.fullW > r.canvas.width) toast(`Çalışma kopyası ${r.canvas.width}×${r.canvas.height}. Orijinal ${r.fullW}×${r.fullH} ${where} duruyor.`);
+/** Says so when a photo is worked on smaller than it is; `where` is the place that still has the original, when one is known. */
+function noteShrunk(r: { canvas: Canvas; fullW: number; fullH: number }, where = '') {
+  if (r.fullW > r.canvas.width) toast(`Çalışma kopyası ${r.canvas.width}×${r.canvas.height}. Orijinal ${r.fullW}×${r.fullH}${where && ` ${where} duruyor`}.`);
 }
 
 export async function openFile(file: Blob, name = 'Adsız') {
@@ -40,7 +40,8 @@ export async function openFile(file: Blob, name = 'Adsız') {
   const { canvas, fullW } = r;
   // Keep the file itself when it was not downscaled, so the original stays bit-exact.
   await newProject(baseName(name), canvas, fullW === canvas.width ? { blob: file } : {});
-  noteShrunk(r, 'dosyanda');
+  // A pasted picture comes through here too, and it has no file to point to.
+  noteShrunk(r);
 }
 
 export async function openUrl(url: string, t: TaskHandle) {

@@ -614,7 +614,7 @@ try {
   // A photo over the working size is scaled down, and that is said.
   await paste(5000, 100);
   await page.locator('.dialog .btn', { hasText: 'Yeni proje olarak aç' }).click();
-  const told = await page.waitForFunction(() => [...document.querySelectorAll('.toast')].some((x) => /4096×82.*5000×100/.test(x.textContent)), null, { timeout: 10000 }).then(() => true, () => false);
+  const told = await page.waitForFunction(() => [...document.querySelectorAll('.toast')].some((x) => /4096×82\. Orijinal 5000×100\.$/.test(x.textContent.trim())), null, { timeout: 10000 }).then(() => true, () => false);
   check('opening a photo over the working size says so', told);
 } catch (e) {
   check('run completed', false, String(e?.message ?? e).split('\n')[0]);
