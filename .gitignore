@@ -1,0 +1,6 @@
+node_modules/
+dist/
+dev/.state/
+test-results/
+*.log
+release/

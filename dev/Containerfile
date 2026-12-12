@@ -1,0 +1,6 @@
+# Dev-only image: Bun for the build and the local harness, plus the tools the
+# Higgsfield cloud sandbox offers (python3, Pillow, numpy, OpenCV, ffmpeg, curl)
+# so the mock backend can run the same helper script the artifact installs there.
+FROM docker.io/oven/bun:1.4.5-alpine
+RUN apk add --no-cache python3 py3-pillow py3-numpy py3-opencv ffmpeg curl bash
+WORKDIR /workspace
