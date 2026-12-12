@@ -37,6 +37,8 @@ for (const t of TARGETS) {
   // Windows needs no such thing, so its program is offered as it is.
   const base = `mercek-${version}-${t.name}`;
   const file = win ? `${base}.exe` : `${base}.tar.gz`;
+  // The licence travels with the program where there is an archive to put it in.
+  if (!win) await $`cp LICENSE ${dir}/LICENSE`;
   if (win) await $`mv ${exe} release/${file}`;
   else await $`tar -C release -czf release/${file} ${base}`;
   await rm(dir, { recursive: true });

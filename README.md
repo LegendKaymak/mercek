@@ -1,6 +1,6 @@
 # Mercek
 
-A photo editor that works with your own Higgsfield account. Select an object with a click and remove, replace or recolour it, split a photo into layers, change the background or the scene, extend the frame, change printed text and turn a photo into a video. Every paid button shows the real credit price before you press it. The interface is in Turkish.
+A photo editor that works with your own Higgsfield account. Select an object with a click and remove, replace or recolour it, split a photo into layers, change the background or the scene, extend the frame, change printed text and turn a photo into a video, with reference images and an end frame of your choice. Every paid button shows the real credit price before you press it. The interface is in Turkish.
 
 *[Türkçe README](README.tr.md)*
 
@@ -70,6 +70,10 @@ Mercek started as a Claude artifact; that route is no longer maintained, though 
 - The macOS, Windows and Linux arm64 programs were built on Linux and have not been started on those systems. The Linux x64 one has.
 - Every model except Nano Banana 3 and Happy Wan. Their request shapes come from the catalogue and their price quotes were accepted, but a quote does not prove a request generates. Ideogram's mask is sent inverted because its catalogue entry says black is the area to edit.
 - On Nano Banana 3 the transparent cutout, masked edits, removal and frame expansion have run at 1K and 2K (the expand frame has to be opaque). The one masked edit sent at 4K failed with valid inputs and no reason given. Still open there: the text settle prompt, naming the objects to separate, references on an expansion, `aspect_ratio: auto`, SVG output and Turkish text.
-- Happy Wan's generate (with an end frame), edit and extend modes.
+- Happy Wan's generate (with an end frame), edit and extend modes, and on every video model a clip with reference images or with an uploaded end frame. Where a model takes either frames or references (Happy Wan, Wan 3.0, MAGI-2 and, as sent here, Kling), the photo goes as the first reference, so the clip may not open on it exactly.
 
 A regional edit blends over a narrow band around the selection; pixels beyond that band stay identical. Four options at 4K can exhaust canvas memory on a phone.
+
+## License
+
+GPL-3.0-or-later, see [LICENSE](LICENSE).
