@@ -32,15 +32,16 @@ export const safeName = (s: string, fallback: string) =>
 
 /** Says so when a photo is worked on smaller than it is; `where` is the place that still has the original, when one is known. */
 function noteShrunk(r: { canvas: Canvas; fullW: number; fullH: number }, where = '') {
-  if (r.fullW > r.canvas.width) toast(`Çalışma kopyası ${r.canvas.width}×${r.canvas.height}. Orijinal ${r.fullW}×${r.fullH}${where && ` ${where} duruyor`}.`);
+  if (r.fullW <= r.canvas.width) return;
+  const kept = where ? ` ${where} duruyor` : '';
+  toast(`Çalışma kopyası ${r.canvas.width}×${r.canvas.height}. Orijinal ${r.fullW}×${r.fullH}${kept}.`);
 }
 
 export async function openFile(file: Blob, name = 'Adsız') {
   const r = await blobToCanvas(file, 4096);
-  const { canvas, fullW } = r;
   // Keep the file itself when it was not downscaled, so the original stays bit-exact.
-  await newProject(baseName(name), canvas, fullW === canvas.width ? { blob: file } : {});
-  // A pasted picture comes through here too, and it has no file to point to.
+  await newProject(baseName(name), r.canvas, r.fullW === r.canvas.width ? { blob: file } : {});
+  // The picture may have been picked, dropped or pasted, so there is no place to name for its original.
   noteShrunk(r);
 }
 
@@ -54,7 +55,7 @@ export async function openUrl(url: string, t: TaskHandle) {
   if (parsed.protocol !== 'https:') throw new Error('Yalnızca https adresleri açılabilir.');
   const r = await downloadImage(parsed.href, workMax(), t.set);
   await newProject(baseName(parsed.pathname.split('/').pop() ?? ''), r.canvas, {});
-  noteShrunk(r, 'adresinde');
+  noteShrunk(r, 'açtığın adreste');
 }
 
 export async function openLibraryItem(item: LibItem, t: TaskHandle) {
