@@ -708,6 +708,61 @@ try {
   await page.waitForSelector('.strip .ver', { timeout: 20000 });
   check('project and history survive a reload', (await versions()) >= 2);
 
+  // The file of a removed reference stays for running operations and other tabs, and goes with the project.
+  /** What the browser store holds: every file key, and for each project the files of its references and of its removed ones. */
+  const stored = () =>
+    page.evaluate(() => new Promise((resolve, reject) => {
+      const open = indexedDB.open('mercek');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const db = open.result;
+        try {
+          const t = db.transaction(['blobs', 'projects']);
+          const files = t.objectStore('blobs').getAllKeys();
+          const all = t.objectStore('projects').getAll();
+          t.oncomplete = () => (db.close(), resolve({ files: files.result, projects: all.result.map((p) => ({ id: p.id, name: p.name, refs: (p.refs ?? []).map((r) => r.blob), gone: p.goneRefs ?? [] })) }));
+          t.onabort = () => (db.close(), reject(t.error));
+        } catch (e) {
+          db.close();
+          reject(e);
+        }
+      };
+    }));
+  /** The store once it is as expected, or null when it does not get there. */
+  const storedWhen = async (ok) => {
+    for (let i = 0; i < 60; i++) {
+      const s = await stored();
+      if (ok(s)) return s;
+      await page.waitForTimeout(150);
+    }
+    return null;
+  };
+  const filesBefore = (await stored()).files;
+  await paste();
+  await page.locator('.dialog .btn', { hasText: 'Referans olarak ekle' }).click();
+  await idle();
+  // The reference is the new file that a stored project lists.
+  const fresh = (p) => p.refs.find((k) => !filesBefore.includes(k));
+  const added = await storedWhen((s) => s.projects.some((p) => fresh(p) && s.files.includes(fresh(p))));
+  const owner = added?.projects.find(fresh);
+  const refKey = owner && fresh(owner);
+  await page.keyboard.press('r');
+  await page.locator('.ref .btn[aria-label="Referansı sil"]').last().click();
+  // Leaving at once: the project is written before another one opens, so the removed file is not forgotten.
+  await page.locator('.topbar .btn[aria-label="Projeler"]').click();
+  await page.locator('.proj:not(.on) .pthumb').first().click();
+  await idle();
+  const remembered = await storedWhen((s) => s.projects.some((p) => p.id === owner?.id && !p.refs.includes(refKey) && p.gone.includes(refKey)));
+  const stayed = !!remembered && remembered.files.includes(refKey);
+  await page.locator('.topbar .btn[aria-label="Projeler"]').click();
+  const others = page.locator('.proj:not(.on)');
+  const row = others.nth(await others.locator('input').evaluateAll((els, name) => els.findIndex((el) => el.value === name), owner?.name));
+  await row.locator('.btn[aria-label="Projeyi sil"]').click();
+  await row.locator('.btn', { hasText: 'Sil' }).click();
+  const left = await storedWhen((s) => !s.projects.some((p) => p.id === owner?.id));
+  check('the file of a removed reference goes with its project', !!refKey && stayed && !!left && !left.files.includes(refKey), JSON.stringify({ refKey, stayed, deleted: !!left }));
+  await page.keyboard.press('Escape');
+
   // Light theme and phone width.
   await page.locator('.topbar .btn[aria-label="Açık tema"]').click();
   await page.waitForTimeout(400);
