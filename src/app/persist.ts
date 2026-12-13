@@ -160,7 +160,7 @@ function clean(p: Project): Project {
     r.thumb = inline(r.thumb);
     if (r.mediaId != null && (typeof r.mediaId !== 'string' || r.mediaId.length > 200)) r.mediaId = undefined;
   }
-  const goneRefs = Array.isArray(p.goneRefs) ? p.goneRefs.filter((k) => typeof k === 'string') : undefined;
+  const goneRefs = Array.isArray(p.goneRefs) ? p.goneRefs.filter((k) => typeof k === 'string') : [];
   return { ...p, videos, refs, goneRefs };
 }
 

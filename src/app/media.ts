@@ -157,7 +157,10 @@ export function copyImage() {
 
 export const patchReference = (id: string, patch: Partial<RefImage>) => updateProject((p) => ({ ...p, refs: p.refs.map((r) => (r.id === id ? { ...r, ...patch } : r)) }));
 export const removeReference = (id: string) =>
-  updateProject((p) => ({ ...p, refs: p.refs.filter((r) => r.id !== id), goneRefs: [...(p.goneRefs ?? []), ...p.refs.filter((r) => r.id === id).map((r) => r.blob)] }));
+  updateProject((p) => {
+    const gone = p.refs.find((r) => r.id === id);
+    return gone ? { ...p, refs: p.refs.filter((r) => r !== gone), goneRefs: [...(p.goneRefs ?? []), gone.blob] } : p;
+  });
 
 export async function setCompareReference(file: Blob) {
   const { canvas } = await blobToCanvas(file, 4096);
