@@ -32,7 +32,8 @@ function typing(e: Event): boolean {
 function onKey(e: KeyboardEvent) {
   if (typing(e) || dialog.value) return;
   const mod = e.ctrlKey || e.metaKey;
-  const k = e.key.toLowerCase();
+  // Shift+i is İ on a Turkish keyboard, and toLowerCase() turns that into an i followed by a combining dot.
+  const k = e.key === 'İ' ? 'i' : e.key.toLowerCase();
   const d = doc.value;
   const stop = () => e.preventDefault();
   // While an operation holds the picture, the keys that change it or open another one are off. The view, the
