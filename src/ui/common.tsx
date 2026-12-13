@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from 'preact/hooks';
 import type { ComponentChildren, JSX } from 'preact';
 import { quoteImage, quoteVideo } from '../hf/tools';
 import { credits, PriceChanged } from '../app/ops';
-import { tasks, toast } from '../app/store';
+import { locked, toast } from '../app/store';
 
 const PATHS: Record<string, string> = {
   move: 'M12 2v20M2 12h20M12 2l-3 3M12 2l3 3M12 22l-3-3M12 22l3-3M2 12l3-3M2 12l3 3M22 12l-3-3M22 12l-3 3',
@@ -135,9 +135,12 @@ export function Tooltips() {
   );
 }
 
-export function Section({ title, children, action }: { title: string; children: ComponentChildren; action?: ComponentChildren }) {
+/** Marks a region that changes the picture as untouchable while an operation holds the picture. */
+export const frozen = () => (locked.value ? ({ inert: true } as Record<string, unknown>) : {});
+
+export function Section({ title, children, action, hold }: { title: string; children: ComponentChildren; action?: ComponentChildren; /** Its controls change the picture. */ hold?: boolean }) {
   return (
-    <section class="sec">
+    <section class="sec" {...(hold ? frozen() : {})}>
       <header>
         <h3>{title}</h3>
         {action}
@@ -252,6 +255,7 @@ export function CostButton({
   disabled,
   kind = 'accent',
   tip,
+  side,
   onRun,
 }: {
   requests: QuoteReq[] | null;
@@ -261,6 +265,8 @@ export function CostButton({
   kind?: 'accent' | 'solid';
   /** What the button does, when its label alone leaves that open. */
   tip?: string;
+  /** The operation leaves the picture alone (a video, an export file), so it can start while another one runs. */
+  side?: boolean;
   /** Gets the quoted price of one result per request, and the number of results that price was shown for. */
   onRun: (units: number[], counts: number[]) => Promise<unknown>;
 }) {
@@ -294,7 +300,7 @@ export function CostButton({
   const total = units && requests ? units.reduce((s, u, i) => s + u * requests[i].count, 0) : null;
   const bal = credits.value.value;
   const short = total != null && bal != null && total > bal;
-  const busy = running || tasks.value.length > 0;
+  const busy = running || (!side && locked.value);
   const blocked = disabled || (short ? `Bakiye yetersiz (${fmtCredits(total!)} kredi gerekiyor)` : '');
 
   const run = async () => {
@@ -303,6 +309,12 @@ export function CostButton({
     setRunning(true);
     try {
       await onRun(units, requests.map((r) => r.count));
+      // A side operation hands the button back as soon as its job is on its way. The price is asked again first,
+      // so a second job is approved on a price shown for it, not on a click that was meant for the first.
+      if (side) {
+        for (const r of requests) quoteCache.delete(r.kind + JSON.stringify(r.params));
+        setNonce((n) => n + 1);
+      }
     } catch (e: any) {
       if (e instanceof PriceChanged || e?.name === 'PriceChanged') {
         // The refused price is the exact one for what would be sent (references and frames included),

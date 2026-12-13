@@ -5,15 +5,15 @@ import { bbox, feather, grow, invert, rectMask } from '../img/mask';
 import { FONTS, isPlain, type Layer, type RefRole } from '../app/model';
 import {
   canDetectText, cutoutParams, detectText, expand, expandParams, foundTexts, frameEdit, frameParams, genCount, genQuality, keepSelectionOnly,
-  layerOutline, markedCopy, planExpand, planRegion, PROMPTS, regionEdit, regionParams, removeBackground, selBox, settleBox, settleLayer, settleThinking, textLayerFor, addTextLayer, type FoundText, type Quality,
+  layerOutline, planExpand, planRegion, PROMPTS, regionEdit, regionParams, removeBackground, selBox, settleBox, settleLayer, settleThinking, textLayerFor, addTextLayer, type FoundText, type Quality,
 } from '../app/ops';
 import { fitResolution, IMAGE_MODELS, imageModel, missing, refRoom, setImageModel, sizeLabel } from '../app/models';
 import { addReference, MAX_REFS, patchReference, recolorLocal, removeReference, selectionToLayer, setCompareReference } from '../app/media';
 import {
-  activeLayerObj, brushSize, commit, commitSoon, compare, compareRef, doc, editingText, expandFrame, fitView, flatten, locked, patchLayer, project, runTask, safely, selectAll, selection, selMode,
+  activeLayerObj, brushSize, commit, commitSoon, compare, compareRef, doc, editingText, expandFrame, fitView, locked, patchLayer, project, runTask, safely, selectAll, selection, selMode,
   strip, tolerance, tool, toast,
 } from '../app/store';
-import { Btn, CostButton, Field, pickFiles, Section, Segmented, Slider, type QuoteReq } from './common';
+import { Btn, CostButton, Field, frozen, pickFiles, Section, Segmented, Slider, type QuoteReq } from './common';
 import { diffNote, diffStats, pickedText } from './Workspace';
 
 /** The image model every paid edit goes to. Shared by the panel and the export dialog. */
@@ -36,8 +36,9 @@ function Lacks({ why }: { why: string }) {
 
 function GenSettings({ quality = true }: { quality?: boolean }) {
   const m = imageModel.value;
+  // A running operation may ask for a second image with these, so they hold still until it ends.
   return (
-    <div class="row gen">
+    <div class="row gen" {...frozen()}>
       <Field label="Seçenek">
         <Segmented value={genCount.value} onChange={(v) => (genCount.value = v)} options={[{ value: 1, label: '1' }, { value: 2, label: '2' }, { value: 4, label: '4' }]} />
       </Field>
@@ -107,7 +108,7 @@ function SelectionOps() {
   const region: QuoteReq[] | null = noMask ? null : [{ kind: 'image', params: regionParams(plan), count }];
   const frame: QuoteReq[] = [{ kind: 'image', params: frameParams(d), count }];
   const edit = (title: string, label: string, prompt: string) => (units: number[], counts: number[]) =>
-    runTask(title, (t) => regionEdit(t, { label, prompt, approved: units[0], count: counts[0], extraGrow: extra, refs: op !== 'remove' }));
+    runTask(title, (t) => regionEdit(t, { label, prompt, approved: units[0], count: counts[0], extraGrow: extra, refs: op === 'remove' ? false : undefined }));
   const validHex = /^#[0-9a-f]{6}$/i.test(hex);
   return (
     <Section title="Seçili alan">
@@ -151,13 +152,8 @@ function SelectionOps() {
           requests={frame}
           label="taşı"
           disabled={!where.trim() && 'Nereye taşınacağını yaz'}
-          onRun={(units, counts) =>
-            runTask('Nesne taşıma', async (t) => {
-              const flat = await flatten(d);
-              // The model sees the object marked on a second copy; afterwards only the pixels that really changed are taken.
-              return frameEdit(t, { label: 'Nesne taşındı', prompt: PROMPTS.move(where.trim()), approved: units[0], count: counts[0], keep: 'changes', extraMedia: markedCopy(flat, selection.value!) });
-            })
-          }
+          // The model sees the object marked on a second copy; afterwards only the pixels that really changed are taken.
+          onRun={(units, counts) => runTask('Nesne taşıma', (t) => frameEdit(t, { label: 'Nesne taşındı', prompt: PROMPTS.move(where.trim()), approved: units[0], count: counts[0], keep: 'changes', mark: selection.value! }))}
         />
       )}
       <div class="row">
@@ -269,7 +265,7 @@ function LayerProps() {
   };
   return (
     <>
-      <Section title={l.name}>
+      <Section title={l.name} hold>
         <Slider label="Opaklık" value={Math.round(l.opacity * 100)} min={0} max={100} unit="%" onInput={(v) => set({ opacity: v / 100 }, 'o')} />
         <Slider label="Boyut" value={Math.round(l.scale * 100)} min={5} max={400} unit="%" onInput={(v) => set({ scale: v / 100 }, 's')} />
         <Slider label="Açı" value={Math.round(l.rot)} min={0} max={359} unit="°" onInput={(v) => set({ rot: v }, 'r')} />
@@ -284,7 +280,7 @@ function LayerProps() {
         </div>
       </Section>
       {l.kind === 'text' && (
-        <Section title="Metin">
+        <Section title="Metin" hold>
           <TextFields l={l} />
         </Section>
       )}
@@ -379,11 +375,11 @@ function TextPanel() {
   return (
     <>
       {l?.kind === 'text' ? (
-        <Section title="Metin" action={<Btn icon="plus" tip="Yeni metin ekle" onClick={addText} />}>
+        <Section title="Metin" hold action={<Btn icon="plus" tip="Yeni metin ekle" onClick={addText} />}>
           <TextFields l={l} />
         </Section>
       ) : (
-        <Section title="Metin">
+        <Section title="Metin" hold>
           <Btn kind="solid" class="wide" icon="plus" onClick={addText}>
             Metin ekle
           </Btn>

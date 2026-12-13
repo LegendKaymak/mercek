@@ -1,20 +1,46 @@
 // Dialogs: open, export, video, projects and connection check.
 import { signal } from '@preact/signals';
-import { useEffect, useMemo, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { RATIOS, nearestRatio } from '../img/composite';
 import { connectorName, inspectRuntime, setConnectorName, type RuntimeReport } from '../hf/bridge';
 import { helperInfo } from '../hf/sandbox';
 import { listGenerations, listMedias, okUrl, type LibItem } from '../hf/tools';
 import { directLoads, thumbSheet, transportState, videoPreview, type Sheet, type VideoPreview } from '../hf/transport';
-import { addImageLayer, addReference, animate, CAMERA, exportRegen, fetchFile, followUpParams, lastExport, MAX_REFS, openFile, openLibraryItem, openUrl, PACE, previewOf, regenParams, renderExport, safeName, saveFile, videoFollowUp, videoParams, VIDEO_DEFAULTS, type LocalExport, type RegenExport, type VideoOpts } from '../app/media';
-import { canFollowUp, fitDuration, fitResolution, fitSize, imageModel, reshapes, setVideoModel, sizeLabel, VIDEO_MODELS, videoModel, videoRatio, type Format } from '../app/models';
+import { addImageLayer, addReference, animate, CAMERA, endFrameFrom, exportRegen, fetchFile, followUpParams, lastExport, MAX_REFS, openFile, openLibraryItem, openUrl, PACE, previewOf, regenParams, renderExport, safeName, saveFile, videoFollowUp, videoParams, videoPlan, VIDEO_DEFAULTS, type EndFrame, type LocalExport, type RegenExport, type VideoOpts } from '../app/media';
+import { canFollowUp, fitDuration, fitResolution, fitSize, imageModel, reshapes, setVideoModel, sizeLabel, VIDEO_MODELS, videoModel, videoRatio, videoRefRoom, type Format } from '../app/models';
 import { credits, refreshBalance } from '../app/ops';
 import { deleteProject, listProjects, renameProject, storage, type ProjectSummary } from '../app/persist';
-import { dialog, doc, flatten, locked, openProject, project, runTask, strip, toast, updateProject } from '../app/store';
-import { Btn, CostButton, Dialog, Field, fmtCredits, Icon, pickFiles, Segmented, Slider } from './common';
+import { dialog, doc, flatten, locked, openProject, project, runTask, startSide, strip, tasks, toast, updateProject, type Task } from '../app/store';
+import { Btn, CostButton, Dialog, Field, fmtCredits, Icon, pickFiles, Segmented, Slider, useElapsed } from './common';
 import { ImageModelPick } from './Panels';
 
 const close = () => (dialog.value = null);
+
+/** The operations that run beside the editor, listed inside a dialog, where the task line is out of sight. */
+function Jobs() {
+  const list = tasks.value.filter((t) => t.scope === 'side');
+  if (!list.length) return null;
+  return (
+    <div class="jobs" aria-live="polite">
+      {list.map((t) => (
+        <JobRow key={t.id} t={t} />
+      ))}
+    </div>
+  );
+}
+
+function JobRow({ t }: { t: Task }) {
+  const elapsed = useElapsed(t.started);
+  return (
+    <div class="job">
+      <span class="spin" />
+      <b>{t.title}</b>
+      <span class="grow">{t.status}</span>
+      <span class="dim mono">{elapsed}</span>
+      <Btn icon="x" tip="İzlemeyi bırak. Gönderilmiş iş Higgsfield'de sürer" onClick={t.cancel} />
+    </div>
+  );
+}
 
 // ---------------------------------------------------------------- open
 
@@ -258,12 +284,17 @@ export function ExportDialog() {
     ratio: shapes.some((x) => x[0] === regen.ratio) ? regen.ratio : shapes.reduce((best, x) => (Math.abs(Math.log((x[1] * d.h) / d.w)) < Math.abs(Math.log((best[1] * d.h) / d.w)) ? x : best))[0],
     transparent: clear && regen.transparent,
   };
+  // Saving reads the picture and changes nothing, so it runs next to anything else.
   const save = () =>
-    runTask('Dosya hazırlanıyor', async () => {
-      const blob = await renderExport({ format, quality: quality / 100, w, h, fit: sameShape ? 'stretch' : fit, background: null });
-      const ok = await saveFile(`${safeName(p.name, 'mercek')}.${format === 'jpeg' ? 'jpg' : format}`, blob);
-      if (!ok) toast('Dosya kaydedilmedi.', 'error');
-    });
+    runTask(
+      'Dosya hazırlanıyor',
+      async () => {
+        const blob = await renderExport({ format, quality: quality / 100, w, h, fit: sameShape ? 'stretch' : fit, background: null });
+        const ok = await saveFile(`${safeName(p.name, 'mercek')}.${format === 'jpeg' ? 'jpg' : format}`, blob);
+        if (!ok) toast('Dosya kaydedilmedi.', 'error');
+      },
+      { side: true, only: 'save' },
+    );
   const download = async () => {
     if (!file) return;
     const blob = await fetchFile(file.url);
@@ -322,7 +353,8 @@ export function ExportDialog() {
             </label>
           )}
           <p class="hint">Görsel yeniden çizilir, küçük ayrıntılar değişebilir</p>
-          <CostButton requests={[{ kind: 'image', params: regenParams(ask), count: 1 }]} label="üret" onRun={(u) => runTask('Dışa aktarım', (t) => exportRegen(t, ask, u[0]))} />
+          <CostButton side requests={[{ kind: 'image', params: regenParams(ask), count: 1 }]} label="üret" onRun={(u) => startSide('Dışa aktarım', (t) => exportRegen(t, ask, u[0]), 'regen')} />
+          <Jobs />
           {file && (
             <div class="row filerow">
               <span class="grow mono">{file.fileName}</span>
@@ -378,6 +410,9 @@ function Player({ url, onReduced }: { url: string; onReduced: (reduced: boolean)
   return <video class="videobox" src={pv.src} poster={pv.poster} controls loop playsInline />;
 }
 
+/** A picture the user gave as the last frame. Kept for the page's life, so closing the dialog does not lose it. */
+const ownEnd = signal<{ project: string; frame: Exclude<EndFrame, null | { node: string }> } | null>(null);
+
 export function AnimateDialog({ videoId }: { videoId?: string }) {
   const p = project.value!;
   const [current, setCurrent] = useState(videoId);
@@ -386,10 +421,16 @@ export function AnimateDialog({ videoId }: { videoId?: string }) {
   const [mode, setMode] = useState<'video_edit' | 'video_extend'>('video_extend');
   const [still, setStill] = useState('');
   const [reduced, setReduced] = useState(false);
+  // The first frame shown is the picture as it is now: an edit can land while the dialog is open.
+  const shown = doc.value!;
   useEffect(() => {
-    if (!item) flatten(doc.value!).then((c) => setStill(previewOf(c, 640)));
-  }, [item]);
-  const set = (patch: Partial<VideoOpts>) => setO({ ...o, ...patch });
+    let live = true;
+    if (!item) flatten(shown).then((c) => live && setStill(previewOf(c, 640)));
+    return () => void (live = false);
+  }, [item, shown]);
+  // What the last render worked out, for handlers that outlive it.
+  const fits = useRef({ count: 0, room: 0, name: '' });
+  const set = (patch: Partial<VideoOpts>) => setO((old) => ({ ...old, ...patch }));
   const m = videoModel.value;
   // The controls show what will really be sent: a value the model does not take is brought to one it does.
   const duration = fitDuration(m, o.duration);
@@ -403,9 +444,64 @@ export function AnimateDialog({ videoId }: { videoId?: string }) {
   const ends = strip.value
     .map((n, i) => ({ id: n.id, label: `${i + 1}. ${n.label}`, doc: n.doc, thumb: n.thumb }))
     .filter((n) => n.id !== p.current && Math.abs(n.doc.w / n.doc.h / (d.w / d.h) - 1) < 0.02);
+  const own = ownEnd.value?.project === p.id ? ownEnd.value.frame : null;
   // A version that is no longer on offer is not sent as the end frame.
-  const end = m.endFrame ? ends.find((n) => n.id === o.endNode) : undefined;
-  const opts: VideoOpts = { ...o, endNode: end?.id ?? '' };
+  const chosen = o.end && 'node' in o.end && !ends.some((n) => n.id === (o.end as { node: string }).node) ? null : o.end;
+  // What goes out is what the model can take of the choices; the controls below show exactly that.
+  const plan = videoPlan({ ...o, end: chosen }, m, p);
+  const opts: VideoOpts = { ...o, end: plan.end, refs: plan.refs.map((r) => r.id) };
+  const room = videoRefRoom(m, !!plan.end);
+  const endNode = plan.end && 'node' in plan.end ? plan.end.node : '';
+  const ownOn = !!plan.end && 'file' in plan.end;
+  fits.current = { count: plan.refs.length, room, name: m.name };
+  const takeRefs = async (files: { file: Blob; name: string }[]) => {
+    let { count } = fits.current;
+    let over = 0;
+    for (const f of files) {
+      // Added for the video: image edits do not pick it up unless it is switched on there.
+      const id = await addReference(f.file, f.name, 'nesne', false).catch((e) => void toast(e.message, 'error'));
+      if (!id) continue;
+      if (count >= fits.current.room) over++;
+      else {
+        count++;
+        setO((old) => ({ ...old, refs: [...old.refs, id] }));
+      }
+    }
+    if (over) toast(`${fits.current.name} burada en fazla ${fits.current.room} referans alıyor, ${over} görsel eklendi ama seçilmedi.`);
+  };
+  const uploadRefs = async () => takeRefs((await pickFiles('image/*', true)).map((f) => ({ file: f, name: f.name })));
+  const uploadEnd = async () => {
+    const [f] = await pickFiles('image/*', false);
+    if (!f) return;
+    try {
+      const frame = (await endFrameFrom(f)) as Exclude<EndFrame, null | { node: string }>;
+      ownEnd.value = { project: p.id, frame };
+      set({ end: frame });
+    } catch (e: any) {
+      toast(e?.message ?? 'Görsel açılamadı.', 'error');
+    }
+  };
+  const toggleRef = (id: string) => {
+    if (opts.refs.includes(id)) return set({ refs: o.refs.filter((x) => x !== id) });
+    if (plan.refs.length >= room) return toast(`${m.name} burada en fazla ${room} referans alıyor.`);
+    set({ refs: [...opts.refs, id] });
+  };
+  // A picture pasted while a new clip is set up is a reference for it.
+  const fresh = !item;
+  const canRef = !!m.refs;
+  useEffect(() => {
+    if (!fresh) return;
+    const paste = (e: ClipboardEvent) => {
+      const file = Array.from(e.clipboardData?.files ?? []).find((f) => f.type.startsWith('image/'));
+      // Office programs put a picture of copied text next to the text itself: that paste is text.
+      if (!file || e.clipboardData?.getData('text/plain').trim()) return;
+      e.preventDefault();
+      if (!canRef) return toast(`${videoModel.value.name} referans görsel almıyor.`);
+      takeRefs([{ file, name: !file.name || /^image\.\w+$/i.test(file.name) ? 'Yapıştırılan görsel' : file.name }]);
+    };
+    window.addEventListener('paste', paste);
+    return () => window.removeEventListener('paste', paste);
+  }, [fresh, canRef]);
   const download = async () => {
     if (!item) return;
     const blob = await fetchFile(item.url);
@@ -438,19 +534,6 @@ export function AnimateDialog({ videoId }: { videoId?: string }) {
           </Field>
         </div>
       )}
-      {!item && m.endFrame && ends.length > 0 && (
-        <Field label="Son kare">
-          <span class="row">
-            <select class="grow" value={opts.endNode} onChange={(e) => set({ endNode: e.currentTarget.value })} data-tip="Video seçtiğin sürümün görüntüsünde biter">
-              <option value="">Otomatik</option>
-              {ends.map((n) => (
-                <option value={n.id}>{n.label}</option>
-              ))}
-            </select>
-            {end?.thumb && <img class="endthumb" src={end.thumb} alt="Son kare" />}
-          </span>
-        </Field>
-      )}
       <div class="row">
         <Field label={m.size.param === 'quality' ? 'Kalite' : 'Çözünürlük'}>
           <Segmented value={size} onChange={(v) => set({ resolution: v })} options={m.size.options.map((v) => ({ value: v, label: sizeLabel(v) }))} />
@@ -461,13 +544,64 @@ export function AnimateDialog({ videoId }: { videoId?: string }) {
           </Field>
         )}
       </div>
-      {!item && reshapes(m, d) && <p class="hint">{m.name} bu oranı üretmiyor, video {videoRatio(m, d)} olur</p>}
+      {!item && reshapes(m, d, plan.asRefs) && <p class="hint">{m.name} bu oranı üretmiyor, video {videoRatio(m, d, plan.asRefs)} olur</p>}
       {m.audio && o.audio && <input type="text" placeholder="Ses nasıl olsun? (isteğe bağlı) Örn. buz şıngırtısı" value={o.sound} onInput={(e) => set({ sound: e.currentTarget.value })} aria-label="Ses tarifi" />}
+    </>
+  );
+  // The pictures a new clip is made from sit under its first frame.
+  const pictures = (
+    <>
+      {m.endFrame && (
+        <div class="field">
+          <span>Son kare</span>
+          <div class="frames" role="group" aria-label="Son kare" {...(plan.asRefs ? { inert: true } : {})}>
+            <button type="button" class={plan.end ? '' : 'on'} aria-pressed={!plan.end} data-tip="Video modelin seçtiği karede biter" onClick={() => set({ end: null })}>
+              Yok
+            </button>
+            {ends.map((n) => (
+              <button type="button" class={endNode === n.id ? 'on' : ''} aria-pressed={endNode === n.id} aria-label={`${n.label} sürümünde bitir`} data-tip={n.label} onClick={() => set({ end: { node: n.id } })}>
+                <img src={n.thumb} alt="" />
+              </button>
+            ))}
+            {own && (
+              <button type="button" class={ownOn ? 'on' : ''} aria-pressed={ownOn} aria-label="Yüklediğin görselde bitir" data-tip="Yüklediğin görsel" onClick={() => set({ end: own })}>
+                <img src={own.thumb} alt="" />
+              </button>
+            )}
+            <Btn kind="solid" icon="upload" tip="Son kare için kendi görselini yükle" onClick={uploadEnd} />
+          </div>
+        </div>
+      )}
+      {m.refs && (
+        <div class="field">
+          <span>Referans görseller</span>
+          {p.refs.length ? (
+            <div class="refstrip" role="group" aria-label="Videonun referans görselleri">
+              {p.refs.map((r) => {
+                const on = opts.refs.includes(r.id);
+                const tip = on ? 'Bu videoda kullanılacak, çıkarmak için tıkla' : 'Bu videoda kullanmak için tıkla';
+                return (
+                  <button type="button" class={on ? '' : 'off'} data-tip={tip} aria-label={`${r.name}. ${tip}`} aria-pressed={on} onClick={() => toggleRef(r.id)}>
+                    <img src={r.thumb} alt="" />
+                  </button>
+                );
+              })}
+              <Btn kind="solid" icon="plus" tip="Referans görsel yükle. Kopyaladığın görseli Ctrl+V ile de yapıştırabilirsin" disabled={p.refs.length >= MAX_REFS} onClick={uploadRefs} />
+            </div>
+          ) : (
+            <Btn kind="solid" class="wide" icon="image" tip="Videoya örnek olacak görseller. Kopyaladığın görseli Ctrl+V ile de yapıştırabilirsin" onClick={uploadRefs}>
+              Referans görsel ekle
+            </Btn>
+          )}
+        </div>
+      )}
+      {plan.asRefs && <p class="hint">{m.name} referansla birlikte ilk ve son kareyi sabitlemiyor, fotoğraf da referans olarak gider</p>}
+      {ownOn && Math.abs((plan.end as { w: number; h: number }).w / (plan.end as { w: number; h: number }).h / (d.w / d.h) - 1) > 0.02 && <p class="hint">Son kare fotoğrafla aynı oranda değil</p>}
     </>
   );
   const pick = (
     <Field label="Video modeli">
-      <select value={m.id} disabled={locked.value} onChange={(e) => setVideoModel(e.currentTarget.value)}>
+      <select value={m.id} onChange={(e) => setVideoModel(e.currentTarget.value)}>
         {VIDEO_MODELS.map((x) => (
           <option value={x.id}>{x.name}</option>
         ))}
@@ -497,6 +631,20 @@ export function AnimateDialog({ videoId }: { videoId?: string }) {
               )}
             </div>
           )}
+          {!item && pictures}
+          <Jobs />
+          {p.videos.length > 0 && (
+            <div class="clips" role="group" aria-label="Bu projenin videoları">
+              {p.videos.map((v) => (
+                <button type="button" class={`ver ${v.id === current ? 'on' : ''}`} aria-pressed={v.id === current} onClick={() => setCurrent(v.id)} data-tip={v.prompt || 'Videoyu aç'}>
+                  <img src={v.thumb} alt="" />
+                  <span>
+                    {v.duration} sn · {sizeLabel(v.resolution)}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </section>
         <section class="pane">
           {pick}
@@ -507,11 +655,12 @@ export function AnimateDialog({ videoId }: { videoId?: string }) {
                 <>
                   {controls}
                   <CostButton
+                    side
                     key={item.id + kind + m.id}
                     requests={[{ kind: 'video', params: followUpParams(o, kind, item), count: 1 }]}
                     label={kind === 'video_edit' ? 'düzenle' : 'uzat'}
                     disabled={!o.prompt.trim() && 'Ne olacağını yaz'}
-                    onRun={(u) => runTask(kind === 'video_edit' ? 'Video düzenleme' : 'Video uzatma', async (t) => setCurrent((await videoFollowUp(t, item, kind, o, u[0])).id))}
+                    onRun={(u) => startSide(kind === 'video_edit' ? 'Video düzenleme' : 'Video uzatma', (t) => videoFollowUp(t, item, kind, o, u[0]))}
                   />
                 </>
               ) : (
@@ -526,7 +675,7 @@ export function AnimateDialog({ videoId }: { videoId?: string }) {
           ) : (
             <>
               {controls}
-              <CostButton key={opts.endNode + m.id} requests={[{ kind: 'video', params: videoParams(opts), count: 1 }]} label="canlandır" onRun={(u) => runTask('Video üretimi', async (t) => setCurrent((await animate(t, opts, u[0])).id))} />
+              <CostButton side key={m.id + (plan.end ? 'e' : '') + plan.refs.length} requests={[{ kind: 'video', params: videoParams(opts), count: 1 }]} label="canlandır" onRun={(u) => startSide('Video üretimi', (t) => animate(t, opts, u[0], shown))} />
             </>
           )}
         </section>
@@ -539,14 +688,16 @@ export function AnimateDialog({ videoId }: { videoId?: string }) {
 
 function IncomingDialog({ file, name, preview }: { file: Blob; name: string; preview: string }) {
   const full = (project.value?.refs.length ?? 0) >= MAX_REFS;
-  const run = (title: string, fn: () => Promise<unknown>) => {
+  // A layer or another photo changes the picture, which waits for a running operation; a reference does not.
+  const held = locked.value && 'Süren işlem bitince yapılabilir';
+  const run = (title: string, fn: () => Promise<unknown>, side = false) => {
     close();
-    runTask(title, fn);
+    runTask(title, fn, { side });
   };
   return (
     <Dialog title="Görsel ne olsun?" onClose={close}>
       <img class="incoming" src={preview} alt="" />
-      <Btn kind="accent" class="wide" icon="layers" tip="Fotoğrafın üstüne ayrı bir katman olarak gelir, taşıyıp boyutlandırabilirsin" onClick={() => run('Katman ekleniyor', () => addImageLayer(file, name))}>
+      <Btn kind="accent" class="wide" icon="layers" disabled={!!held} tip={held || 'Fotoğrafın üstüne ayrı bir katman olarak gelir, taşıyıp boyutlandırabilirsin'} onClick={() => run('Katman ekleniyor', () => addImageLayer(file, name))}>
         Katman olarak ekle
       </Btn>
       <Btn
@@ -555,11 +706,11 @@ function IncomingDialog({ file, name, preview }: { file: Blob; name: string; pre
         icon="refs"
         disabled={full}
         tip={full ? `En fazla ${MAX_REFS} referans eklenebilir` : 'Fotoğrafa girmez, yapay zekaya örnek olarak gider'}
-        onClick={() => run('Referans ekleniyor', async () => void ((await addReference(file, name)) && toast('Referans eklendi.')))}
+        onClick={() => run('Referans ekleniyor', async () => void ((await addReference(file, name)) && toast('Referans eklendi.')), true)}
       >
         Referans olarak ekle
       </Btn>
-      <Btn kind="solid" class="wide" icon="folder" onClick={() => run('Fotoğraf açılıyor', () => openFile(file, name))}>
+      <Btn kind="solid" class="wide" icon="folder" disabled={!!held} tip={held || undefined} onClick={() => run('Fotoğraf açılıyor', () => openFile(file, name))}>
         Yeni proje olarak aç
       </Btn>
     </Dialog>
@@ -689,7 +840,7 @@ export function ConnectionDialog() {
         <Field label="Higgsfield bağlantısının Claude'daki adı">
           <div class="row">
             <input type="text" class="grow" value={name} placeholder="Higgsfield" onInput={(e) => setName(e.currentTarget.value)} />
-            <Btn kind="solid" disabled={locked.value} onClick={() => (setConnectorName(name), check())}>
+            <Btn kind="solid" disabled={tasks.value.length > 0} tip={tasks.value.length > 0 ? 'Süren işler bitince değiştirilebilir' : undefined} onClick={() => (setConnectorName(name), check())}>
               Kullan
             </Btn>
           </div>
@@ -706,7 +857,8 @@ export function Dialogs() {
     case 'open':
       return <OpenDialog />;
     case 'export':
-      return doc.value ? <ExportDialog /> : null;
+      // Its sizes start from the picture's own, so a picture that changed shape gets a fresh dialog.
+      return doc.value ? <ExportDialog key={`${doc.value.w}x${doc.value.h}`} /> : null;
     case 'animate':
       return doc.value ? <AnimateDialog videoId={d.videoId} /> : null;
     case 'projects':

@@ -8,7 +8,7 @@ import {
   activeLayer, activeLayerObj, actualSize, brushSize, commitSoon, compare, dialog, doc, editingText, fitView, initTheme, locked, openProject, patchLayer, project,
   panelOpen, pickedLayers, redo, runTask, safely, selectAll, selection, stripOpen, toast, tool, undo, viewport, zoomAt,
 } from '../app/store';
-import { frozen, History, Layers, Status, StorageNote, Toolbar, TOOL_KEYS, TopBar } from './Chrome';
+import { History, Layers, Status, StorageNote, Toolbar, TOOL_KEYS, TopBar } from './Chrome';
 import { Btn, Icon, pickFiles, Tooltips } from './common';
 import { Dialogs } from './Dialogs';
 import { Properties } from './Panels';
@@ -35,10 +35,11 @@ function onKey(e: KeyboardEvent) {
   const k = e.key.toLowerCase();
   const d = doc.value;
   const stop = () => e.preventDefault();
-  // While an operation runs only the view can change: zoom, pan and the one-key look at the original.
+  // While an operation holds the picture, the keys that change it or open another one are off. The view, the
+  // selection and the tools stay usable.
   const busy = locked.value;
   if (mod) {
-    if (busy && !['0', '1', '+', '=', '-'].includes(k)) return ['z', 'y', 'o', 'e', 'a', 'd', 'j', 'g'].includes(k) ? stop() : undefined;
+    if (busy && ['o', 'j', 'g', ']', '['].includes(k)) return stop();
     if (k === 'z') return stop(), e.shiftKey ? redo() : undo();
     if (k === 'y') return stop(), redo();
     if (k === 'o') return stop(), (dialog.value = { type: 'open' });
@@ -70,7 +71,6 @@ function onKey(e: KeyboardEvent) {
     if (!e.repeat) compare.value = { ...compare.value, peek: true };
     return;
   }
-  if (busy) return;
   if (k === 'escape') {
     if (compare.value.mode !== 'off') compare.value = { ...compare.value, mode: 'off' };
     else selection.value = null;
@@ -78,7 +78,7 @@ function onKey(e: KeyboardEvent) {
   }
   if (k === '[' || k === ']') return void (brushSize.value = Math.max(4, Math.min(400, Math.round(brushSize.value * (k === ']' ? 1.2 : 1 / 1.2)))));
   const l = activeLayerObj.value;
-  if (l && !l.locked && tool.value === 'move') {
+  if (!busy && l && !l.locked && tool.value === 'move') {
     const step = e.shiftKey ? 10 : 1;
     const move: Record<string, [number, number]> = { arrowleft: [-step, 0], arrowright: [step, 0], arrowup: [0, -step], arrowdown: [0, step] };
     if (move[k]) {
@@ -102,7 +102,8 @@ function describing(el: EventTarget | null): boolean {
 }
 
 function onPaste(e: ClipboardEvent) {
-  if (dialog.value || locked.value) return;
+  // An open dialog takes its own pastes.
+  if (dialog.value) return;
   const file = Array.from(e.clipboardData?.files ?? []).find((f) => f.type.startsWith('image/'));
   // A pasted picture has no name of its own; browsers call every one of them "image.png".
   const name = file && (!file.name || /^image\.\w+$/i.test(file.name) ? 'Yapıştırılan görsel' : file.name);
@@ -111,7 +112,7 @@ function onPaste(e: ClipboardEvent) {
   const text = e.clipboardData?.getData('text/plain').trim() ?? '';
   if (file && name && !text && project.value && describing(e.target)) {
     e.preventDefault();
-    runTask('Referans ekleniyor', async () => void ((await addReference(file, name)) && toast('Referans eklendi.')));
+    runTask('Referans ekleniyor', async () => void ((await addReference(file, name)) && toast('Referans eklendi.')), { side: true });
     return;
   }
   if (typing(e)) return;
@@ -201,7 +202,7 @@ export function App() {
         )}
       </main>
       {has && panel && (
-        <aside class="side" {...frozen()}>
+        <aside class="side">
           <div class="props">
             <Properties />
           </div>

@@ -410,15 +410,22 @@ try {
   // With everything on automatic the button works without a prompt; the controls add their wording and an end frame.
   const free = await page.waitForFunction(() => [...document.querySelectorAll('.dialog .cost button')].some((x) => /krediye canlandır/.test(x.textContent) && !x.disabled && x.getAttribute('aria-disabled') !== 'true'), null, { timeout: 15000 }).then(() => true, () => false);
   check('video needs no prompt on automatic', free);
+  // Nothing ends the clip unless it is picked.
+  const frames = page.locator('.dialog .frames');
+  check('no end frame is set to begin with', (await frames.locator('button[aria-pressed="true"]').innerText()) === 'Yok');
   await page.fill('.dialog textarea', 'buz küpleri erir');
   await page.locator('.dialog .field', { hasText: 'Kamera' }).locator('select').selectOption({ label: 'Yaklaş' });
   await page.locator('.dialog .field', { hasText: 'Tempo' }).locator('button', { hasText: 'Sakin' }).click();
-  await page.locator('.dialog .field', { hasText: 'Son kare' }).locator('select').selectOption({ index: 1 });
+  await frames.locator('button:has(img)').first().click();
   await page.fill('.dialog input[aria-label="Ses tarifi"]', 'buz şıngırtısı');
   await shot('16-animate');
   const vlabel = await run('canlandır');
   check('video price is quoted', /krediye canlandır/.test(vlabel), vlabel);
   check('video controls reach the request', ['buz küpleri erir', 'pushes in', 'slow and gentle', 'Sound: buz şıngırtısı', '"role":"start_image"', '"role":"end_image"'].every((x) => lastPrompt.includes(x)), lastPrompt.slice(0, 400));
+  // The clip is made beside the editor. When it is done it is listed in the dialog and opens with a click.
+  const clips = page.locator('.dialog .clips .ver');
+  check('a finished clip is listed in the dialog', (await clips.count()) === 1);
+  await clips.last().click();
   await page.waitForSelector('video.videobox', { timeout: 120000 });
   const playable = await page.evaluate(
     () => new Promise((r) => {
@@ -437,11 +444,12 @@ try {
   check('a model that cannot extend or edit a clip says so', /uzatamıyor/.test(await page.locator('.dialog .warn').innerText().catch(() => '')));
   await page.locator('.dialog .btn', { hasText: 'Fotoğraftan yeni video' }).click();
   const veo = page.locator('.dialog .pane').last();
-  check('the video controls follow the model', (await veo.locator('.field', { hasText: 'Kalite' }).count()) === 1 && (await veo.locator('.field', { hasText: 'Ses' }).count()) === 0 && (await veo.locator('.field', { hasText: 'Son kare' }).count()) === 0 && (await veo.locator('.field', { hasText: 'Süre' }).locator('button').allInnerTexts()).join() === '4 sn,6 sn,8 sn');
+  check('the video controls follow the model', (await veo.locator('.field', { hasText: 'Kalite' }).count()) === 1 && (await veo.locator('.field', { hasText: 'Ses' }).count()) === 0 && (await page.locator('.dialog .field', { hasText: 'Son kare' }).count()) === 0 && (await page.locator('.dialog .field', { hasText: 'Referans görseller' }).count()) === 0 && (await veo.locator('.field', { hasText: 'Süre' }).locator('button').allInnerTexts()).join() === '4 sn,6 sn,8 sn');
   await shot('17a-veo');
   await run('canlandır');
   const vp = lastParams();
   check('the video request is built for the chosen model', vp.model === 'veo3_1' && vp.quality === 'basic' && vp.aspect_ratio === '16:9' && [4, 6, 8].includes(vp.duration) && vp.medias.map((x) => x.role).join() === 'start_image' && !('generate_audio' in vp) && !('mode' in vp) && !('resolution' in vp), JSON.stringify({ ...vp, prompt: undefined }));
+  await clips.last().click();
   await page.waitForSelector('video.videobox', { timeout: 120000 });
   check('a clip remembers the model that made it', /Veo 3\.1/.test(await page.locator('.dialog .pane').first().innerText()));
   await vmodel.selectOption('happy_wan');
@@ -452,6 +460,122 @@ try {
   const editQuote = videoQuotes.filter((x) => x.includes('"mode":"video_edit"')).at(-1) ?? '';
   check('the price of a video edit is asked with the clip', editQuote.includes('"role":"video_references"'), editQuote.slice(0, 300));
   await page.keyboard.press('Escape');
+
+  // Reference images for a clip are picked by hand. On a model that takes either frames or references,
+  // the photo goes as a reference too and no first or last frame is set.
+  // Starts a clip and waits until its request has gone out, so the request can be read.
+  const startClip = async (words) => {
+    await page.fill('.dialog textarea', words);
+    await page.waitForFunction(() => [...document.querySelectorAll('.dialog .cost button')].some((x) => /\d.* krediye canlandır/.test(x.textContent) && !x.disabled), null, { timeout: 20000 });
+    await cost('canlandır').click();
+    for (let i = 0; i < 300 && !(lastPrompt.includes('generate_video_batch') && lastPrompt.includes(words)); i++) await page.waitForTimeout(100);
+  };
+  const jobRows = (n) => page.waitForFunction((k) => document.querySelectorAll('.dialog .job').length === k, n, { timeout: 60000 }).then(() => true, () => false);
+  const roles = () => lastParams().medias.map((x) => x.role).join();
+  await page.locator('.topbar .btn', { hasText: 'Canlandır' }).click();
+  await page.waitForSelector('.dialog .frames');
+  // An end frame is picked first: where references replace the frames it is set aside, and that is shown.
+  await page.locator('.dialog .frames button:has(img)').first().click();
+  await paste();
+  const vrefs = page.locator('.dialog .refstrip');
+  await vrefs.locator('button[aria-pressed="true"]').waitFor({ timeout: 15000 });
+  check('a picture pasted into the video dialog becomes its reference', (await vrefs.locator('button[aria-pressed="true"]').count()) === 1 && /fotoğraf da referans olarak gider/.test(await page.locator('.dialog').innerText()));
+  check('the end frame is shown as off where references replace the frames', (await page.locator('.dialog .frames[inert]').count()) === 1 && (await page.locator('.dialog .frames button[aria-pressed="true"]').innerText()) === 'Yok');
+  await shot('17b-video-refs');
+  await startClip('mock-slow kutu yavaşça döner');
+  // The button is free again once the job is on its way, and the next clip can go to another model.
+  check('a clip that is being made is listed in the dialog', await jobRows(1));
+  let rp = lastParams();
+  check('references replace the frames where a model cannot mix them', rp.model === 'happy_wan' && rp.mode === 'generate' && rp.aspect_ratio === '16:9' && roles() === 'image_references,image_references' && /image 1 is the photo to bring to life/.test(rp.prompt) && /image 2 is an object reference/.test(rp.prompt), JSON.stringify(rp).slice(0, 400));
+  await vmodel.selectOption('seedance_2_5');
+  check('the video model can be changed while a clip is made', (await vmodel.inputValue()) === 'seedance_2_5' && (await page.locator('.dialog .frames[inert]').count()) === 0);
+  await startClip('mock-slow ikinci video');
+  check('a second clip is made next to the first', await jobRows(2));
+  rp = lastParams();
+  check('a model that takes both gets the frames and the references', rp.model === 'seedance_2_5' && rp.mode === 'omni_reference' && rp.aspect_ratio === 'auto' && roles() === 'start_image,end_image,image_references' && /in the order given: an object reference\./.test(rp.prompt) && rp.use_unlim === false, JSON.stringify(rp).slice(0, 400));
+  await vmodel.selectOption('kling4_0');
+  const klingRef = await page.waitForFunction(() => [...document.querySelectorAll('.dialog .cost button')].some((x) => /\d.* krediye canlandır/.test(x.textContent)), null, { timeout: 20000 }).then(() => true, () => false);
+  check('Kling takes references in its reference mode', klingRef && videoQuotes.some((x) => x.includes('"kling4_0"') && x.includes('"mode":"reference-to-video"')));
+  // With the reference off again the clip keeps its frames, and its last one can be a picture of the user's own.
+  await vmodel.selectOption('happy_wan');
+  await vrefs.locator('button[aria-pressed="true"]').click();
+  const png = Buffer.from(await page.evaluate(() => {
+    const c = document.createElement('canvas');
+    c.width = 400;
+    c.height = 400;
+    const g = c.getContext('2d');
+    g.fillStyle = '#2a7ac0';
+    g.fillRect(0, 0, 400, 400);
+    return c.toDataURL('image/png').split(',')[1];
+  }), 'base64');
+  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), page.locator('.dialog .frames .btn').click()]);
+  await chooser.setFiles({ name: 'son-kare.png', mimeType: 'image/png', buffer: png });
+  await page.locator('.dialog .frames button[aria-label="Yüklediğin görselde bitir"][aria-pressed="true"]').waitFor({ timeout: 15000 });
+  check('an end frame of another shape is pointed out', /Son kare fotoğrafla aynı oranda değil/.test(await page.locator('.dialog').innerText()));
+  await shot('17c-own-end');
+  await startClip('kendi son karemde biter');
+  check('a third clip is made at the same time', await jobRows(3));
+  check('an uploaded picture goes as the end frame', roles() === 'start_image,end_image' && uploads.some((n) => n.startsWith('mercek-son-kare-')), roles());
+  await page.keyboard.press('Escape');
+  // The editor is not held while clips are made: an edit of the picture runs next to them.
+  check('the editor stays free while clips are made', (await page.locator('.layers[inert]').count()) === 0 && (await page.locator('.task').count()) >= 2);
+  await page.keyboard.press('Control+d');
+  await page.keyboard.press('m');
+  const e1 = await at(200, 150, 1536, 864), e2 = await at(420, 330, 1536, 864);
+  await page.mouse.move(e1.x, e1.y);
+  await page.mouse.down();
+  await page.mouse.move(e2.x, e2.y, { steps: 4 });
+  await page.mouse.up();
+  await page.locator('.chips button', { hasText: 'Değiştir' }).click();
+  const what = page.locator('textarea[placeholder^="Yerine ne gelsin"]');
+  await what.fill('mock-slow mavi bir vazo');
+  const busyVersion = await page.locator('.strip .ver.on span').innerText();
+  await page.waitForFunction(() => [...document.querySelectorAll('.cost button')].some((x) => /\d.* krediye değiştir/.test(x.textContent) && !x.disabled), null, { timeout: 20000 });
+  await cost('değiştir').click();
+  await page.waitForSelector('.layers[inert]', { timeout: 20000 });
+  // While the edit runs only the picture is held: the next area can be marked and the next words written.
+  const e3 = await at(900, 500, 1536, 864), e4 = await at(1100, 700, 1536, 864);
+  await page.mouse.move(e3.x, e3.y);
+  await page.mouse.down();
+  await page.mouse.move(e4.x, e4.y, { steps: 4 });
+  await page.mouse.up();
+  await what.fill('sıradaki düzenleme');
+  await page.locator('.toolbar .btn[aria-label="Fırça ile seç"]').click();
+  const held = { layers: await page.locator('.layers[inert]').count(), versions: await page.locator('.strip[inert]').count(), tool: await page.locator('.toolbar .btn.on[aria-label="Fırça ile seç"]').count(), count: await page.locator('.row.gen[inert]').count() };
+  check('an edit holds the picture and nothing else', held.layers === 1 && held.versions === 1 && held.tool === 1 && held.count === 1, JSON.stringify(held));
+  // The video dialog opens meanwhile. Its first frame is the picture as it is, also once the edit has landed.
+  await page.locator('.topbar .btn', { hasText: 'Canlandır' }).click();
+  await page.waitForSelector('.dialog img.videobox', { timeout: 20000 });
+  const firstFrame = () => page.locator('.dialog img.videobox').getAttribute('src');
+  const frameBefore = await firstFrame();
+  const stillRunning = (await page.locator('.layers[inert]').count()) === 1;
+  await idle(150000);
+  await page.waitForFunction((old) => document.querySelector('.dialog img.videobox')?.getAttribute('src') !== old, frameBefore, { timeout: 15000 }).catch(() => {});
+  check('the first frame in the video dialog follows an edit that lands', stillRunning && (await firstFrame()) !== frameBefore);
+  await page.keyboard.press('Escape');
+  // The version before it had an undone step ahead of it, so the strip is read by its current entry, not its length.
+  const landed = { version: await page.locator('.strip .ver.on span').innerText(), area: await page.locator('h3', { hasText: 'Seçili alan' }).isVisible(), words: await what.inputValue(), held: await page.locator('.layers[inert]').count() };
+  check('the edit lands, and what was prepared for the next one stays', landed.version === 'Nesne değişti' && landed.version !== busyVersion && landed.area && landed.words === 'sıradaki düzenleme' && landed.held === 0, JSON.stringify(landed));
+  check('the clips made meanwhile all arrive', /Videolar 5/.test(await page.locator('.history .tabs').innerText()), await page.locator('.history .tabs').innerText());
+  await page.keyboard.press('Control+d');
+  // A clip that finishes after another photo was opened goes into the project it was made for.
+  await page.locator('.topbar .btn', { hasText: 'Canlandır' }).click();
+  await page.waitForSelector('.dialog .frames');
+  await page.locator('.dialog .frames button', { hasText: 'Yok' }).click();
+  await startClip('mock-slow başka projeye geçince');
+  await jobRows(1);
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Control+o');
+  await page.waitForSelector('.libgrid .tile', { timeout: 30000 });
+  await page.locator('.libgrid .tile').last().click();
+  await page.waitForFunction(() => document.querySelectorAll('.strip .ver').length === 1, null, { timeout: 150000 });
+  const moved = await page.waitForFunction(() => [...document.querySelectorAll('.toast')].some((x) => /projesine eklendi/.test(x.textContent)), null, { timeout: 150000 }).then(() => true, () => false);
+  await idle(150000);
+  await page.locator('.topbar .btn[aria-label="Projeler"]').click();
+  await page.locator('.proj').filter({ hasNotText: /(^|\D)1 sürüm/ }).first().locator('.pthumb').click();
+  await page.waitForFunction(() => document.querySelectorAll('.strip .ver').length > 1, null, { timeout: 30000 });
+  check('a clip made for another project is added to that project', moved && /Videolar 6/.test(await page.locator('.history .tabs').innerText()), await page.locator('.history .tabs').innerText());
+  await idle();
 
   // Export.
   await page.keyboard.press('Control+e');
@@ -496,7 +620,7 @@ try {
   await page.locator('.field', { hasText: 'Günün saati' }).locator('select').selectOption({ label: 'Gece' });
   await shot('18b-reference');
   await run('sahneyi değiştir');
-  check('both references travel with the request', (lastPrompt.match(/"role":"image_references"/g) ?? []).length === 3 && /image 3 is a object reference/.test(lastPrompt), lastPrompt.slice(0, 300));
+  check('both references travel with the request', (lastPrompt.match(/"role":"image_references"/g) ?? []).length === 3 && /image 3 is an object reference/.test(lastPrompt), lastPrompt.slice(0, 300));
   await strip.locator('button[aria-pressed="true"]').first().click();
   await strip.locator('button[aria-pressed="true"]').first().click();
   await page.waitForTimeout(200);

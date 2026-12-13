@@ -109,8 +109,11 @@ function startJob(kind: 'image' | 'video', params: any): MockJob | string {
   const spec = { kind, out: cdnPath(job.file), params, inputs };
   const proc = Bun.spawn(['python3', 'dev/mockgen.py'], { stdin: new Blob([JSON.stringify(spec)]), stdout: 'pipe', stderr: 'pipe' });
   setTimeout(() => job.status === 'pending' && (job.status = 'processing'), 700);
+  // "mock-slow" in a prompt keeps the job going for a while, like a long video.
+  const slow = typeof params.prompt === 'string' && /mock-slow/.test(params.prompt) ? Bun.sleep(15000) : null;
   job.proc = proc.exited.then(async (code) => {
     const out = await new Response(proc.stdout).text();
+    await slow;
     if (code === 0) {
       try {
         const size = JSON.parse(out);

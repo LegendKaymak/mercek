@@ -9,13 +9,10 @@ import { storage } from '../app/persist';
 import { sizeLabel } from '../app/models';
 import { FAVICON } from '../icon';
 import {
-  activeLayer, actualSize, canRedo, canUndo, children, commit, dialog, doc, fitView, goTo, layerPicks, locked, mutate, patchLayer, peekCanvas, pickedLayers, project, redo, redrawTick,
+  activeLayer, actualSize, canRedo, canUndo, children, commit, dialog, doc, fitView, goTo, layerPicks, mutate, patchLayer, peekCanvas, pickedLayers, project, redo, redrawTick,
   runTask, safely, strip, tasks, theme, toasts, toggleTheme, tool, undo, updateProject, view, viewport, zoomAt, type Tool,
 } from '../app/store';
-import { Btn, CostButton, fmtCredits, Icon, useElapsed, type QuoteReq } from './common';
-
-/** Marks a region as untouchable while an operation runs, so its result lands on the version it was made for. */
-export const frozen = () => (locked.value ? ({ inert: true } as Record<string, unknown>) : {});
+import { Btn, CostButton, fmtCredits, frozen, Icon, useElapsed, type QuoteReq } from './common';
 
 export function TopBar() {
   const p = project.value;
@@ -59,10 +56,10 @@ export function TopBar() {
             </>
           ) : c.state === 'loading' ? 'Bakiye okunuyor' : c.state === 'error' ? 'Bağlantı yok' : 'Bakiye'}
         </button>
-        <Btn kind="accent" icon="film" disabled={!p || locked.value} tip="Fotoğrafı videoya çevir" onClick={() => (dialog.value = { type: 'animate' })}>
+        <Btn kind="accent" icon="film" disabled={!p} tip="Fotoğrafı videoya çevir" onClick={() => (dialog.value = { type: 'animate' })}>
           Canlandır
         </Btn>
-        <Btn kind="solid" icon="export" disabled={!p || locked.value} tip="Dışa aktar" keys="Ctrl+E" onClick={() => (dialog.value = { type: 'export' })}>
+        <Btn kind="solid" icon="export" disabled={!p} tip="Dışa aktar" keys="Ctrl+E" onClick={() => (dialog.value = { type: 'export' })}>
           Dışa aktar
         </Btn>
         <Btn icon={theme.value === 'dark' ? 'sun' : 'moon'} tip={theme.value === 'dark' ? 'Açık tema' : 'Koyu tema'} onClick={toggleTheme} />
@@ -89,7 +86,7 @@ export const TOOL_KEYS: Record<string, Tool> = Object.fromEntries(TOOLS.map(([id
 
 export function Toolbar() {
   return (
-    <nav class="toolbar" aria-label="Araçlar" {...frozen()}>
+    <nav class="toolbar" aria-label="Araçlar">
       {TOOLS.map(([id, icon, name, key]) => (
         <button type="button" class={`btn ghost sq ${tool.value === id ? 'on' : ''}`} data-tip={name} data-keys={key} data-tip-side="right" aria-label={name} aria-pressed={tool.value === id} disabled={!doc.value} onClick={() => (tool.value = id)}>
           <Icon name={icon} size={20} />
@@ -158,7 +155,7 @@ export function Layers() {
   const blocked = separateBlock(selBox.value);
   const requests: QuoteReq[] | null = blocked ? null : [...(plan.cutoutParams ? [{ kind: 'image' as const, params: plan.cutoutParams, count: 1 }] : []), { kind: 'image' as const, params: plan.fillParams, count: 1 }];
   return (
-    <section class="layers">
+    <section class="layers" {...frozen()}>
       <header>
         <h3 data-tip="Birden fazla katman için Ctrl ile tıkla, aralık için Shift ile tıkla">{many ? `${picked.length} katman seçili` : 'Katmanlar'}</h3>
         <div class="row">
@@ -263,7 +260,7 @@ export function History() {
     if (next) goTo(next);
   };
   return (
-    <footer class="history" {...frozen()}>
+    <footer class="history">
       <div class="tabs">
         <button type="button" class={tab === 'versions' ? 'on' : ''} onClick={() => setTab('versions')}>
           Sürümler
@@ -272,7 +269,7 @@ export function History() {
           Videolar{p.videos.length ? ` ${p.videos.length}` : ''}
         </button>
       </div>
-      <div class="strip" ref={list}>
+      <div class="strip" ref={list} {...(tab === 'versions' ? frozen() : {})}>
         {tab === 'versions' &&
           nodes.map((n, i) => (
             <button type="button" class={`ver ${n.id === p.current ? 'on' : ''} ${nodes.findIndex((x) => x.id === p.current) < i ? 'ahead' : ''}`} onClick={() => goTo(n.id)} data-tip={`${n.label}${n.credits ? ` · ${fmtCredits(n.credits)} kredi` : ''}`}>
