@@ -100,6 +100,8 @@ export interface Project {
   /** For each version, the child that redo goes to. */
   redo: Record<string, string>;
   refs: RefImage[];
+  /** Files of removed references. A running operation or another tab may still use them, so they go with the project. */
+  goneRefs?: string[];
   videos: VideoItem[];
 }
 

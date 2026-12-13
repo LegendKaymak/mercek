@@ -160,7 +160,8 @@ function clean(p: Project): Project {
     r.thumb = inline(r.thumb);
     if (r.mediaId != null && (typeof r.mediaId !== 'string' || r.mediaId.length > 200)) r.mediaId = undefined;
   }
-  return { ...p, videos, refs };
+  const goneRefs = Array.isArray(p.goneRefs) ? p.goneRefs.filter((k) => typeof k === 'string') : undefined;
+  return { ...p, videos, refs, goneRefs };
 }
 
 export interface ProjectSummary {
@@ -227,6 +228,7 @@ export function deleteProject(id: string) {
     const keys = new Set<string>();
     for (const n of Object.values(p.nodes)) for (const l of n.doc.layers) if (l.blob) keys.add(l.blob);
     for (const r of p.refs) keys.add(r.blob);
+    for (const k of p.goneRefs ?? []) keys.add(k);
     await new Promise<void>((resolve) => {
       const t = db.transaction(['projects', 'blobs'], 'readwrite');
       t.objectStore('projects').delete(id);

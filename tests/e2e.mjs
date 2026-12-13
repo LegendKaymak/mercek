@@ -708,6 +708,36 @@ try {
   await page.waitForSelector('.strip .ver', { timeout: 20000 });
   check('project and history survive a reload', (await versions()) >= 2);
 
+  // The file of a removed reference stays for running operations and other tabs, and goes with the project.
+  const blobKeys = () =>
+    page.evaluate(() => new Promise((resolve, reject) => {
+      const open = indexedDB.open('mercek');
+      open.onerror = () => reject(open.error);
+      open.onsuccess = () => {
+        const all = open.result.transaction('blobs').objectStore('blobs').getAllKeys();
+        all.onsuccess = () => (open.result.close(), resolve(all.result));
+      };
+    }));
+  const keysBefore = await blobKeys();
+  await paste();
+  await page.locator('.dialog .btn', { hasText: 'Referans olarak ekle' }).click();
+  await idle();
+  await page.waitForTimeout(1200);
+  const refKey = (await blobKeys()).find((k) => !keysBefore.includes(k));
+  await page.keyboard.press('r');
+  await page.locator('.ref .btn[aria-label="Referansı sil"]').last().click();
+  await page.waitForTimeout(1200);
+  const stayed = (await blobKeys()).includes(refKey);
+  await page.locator('.topbar .btn[aria-label="Projeler"]').click();
+  await page.locator('.proj:not(.on) .pthumb').first().click();
+  await idle();
+  await page.locator('.topbar .btn[aria-label="Projeler"]').click();
+  await page.locator('.proj:not(.on)').locator('.btn[aria-label="Projeyi sil"]').click();
+  await page.locator('.proj .btn', { hasText: 'Sil' }).click();
+  await page.waitForTimeout(1200);
+  check('the file of a removed reference goes with its project', !!refKey && stayed && !(await blobKeys()).includes(refKey), JSON.stringify({ refKey, stayed }));
+  await page.keyboard.press('Escape');
+
   // Light theme and phone width.
   await page.locator('.topbar .btn[aria-label="Açık tema"]').click();
   await page.waitForTimeout(400);
